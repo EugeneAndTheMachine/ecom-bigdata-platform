@@ -114,15 +114,17 @@ TTL toDateTime(event_time) + INTERVAL 30 DAY;
 -- ---------------------------------------------------------------------------
 -- Convenience views for Grafana
 -- ---------------------------------------------------------------------------
+-- ClickHouse resolves an alias before a column of the same name, so the ratios must use the
+-- aliases (views = sum(views)); writing sum(views) again would nest aggregates (ILLEGAL_AGGREGATION).
 CREATE VIEW IF NOT EXISTS realtime.v_funnel_last_5m AS
 SELECT
     category_l1,
     sum(views)     AS views,
     sum(carts)     AS carts,
     sum(purchases) AS purchases,
-    round(if(sum(views) = 0, 0, sum(carts) / sum(views)), 4)         AS view_to_cart,
-    round(if(sum(carts) = 0, 0, sum(purchases) / sum(carts)), 4)     AS cart_to_purchase,
-    round(if(sum(views) = 0, 0, sum(purchases) / sum(views)), 4)     AS view_to_purchase,
+    round(if(views = 0, 0, carts / views), 4)         AS view_to_cart,
+    round(if(carts = 0, 0, purchases / carts), 4)     AS cart_to_purchase,
+    round(if(views = 0, 0, purchases / views), 4)     AS view_to_purchase,
     sum(revenue)   AS revenue
 FROM realtime.rt_funnel_1m FINAL
 WHERE window_start >= now() - INTERVAL 5 MINUTE

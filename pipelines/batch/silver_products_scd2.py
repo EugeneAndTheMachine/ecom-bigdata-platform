@@ -44,6 +44,10 @@ def daily_snapshot(events: DataFrame) -> DataFrame:
 def main(argv: list[str] | None = None) -> int:
     args = parse_ds(argv)
     spark = get_spark(f"silver_products_scd2_{args.ds}")
+    if not delta_exists(spark, SILVER_EVENTS.path):   # no event has ever reached Silver yet
+        log.warning("silver.events does not exist yet — no product snapshot for %s", args.ds)
+        spark.stop()
+        return 0
     events = spark.read.format("delta").load(SILVER_EVENTS.path).where(F.col("event_date") == args.ds)
     updates = daily_snapshot(events)
 

@@ -1,8 +1,9 @@
--- Grain: one event. Incremental MERGE on event_id. A row is (re)processed when it is recent
--- on EITHER clock:
---   * event_date within lookback_days of the newest event   -> late events of recent days
---   * ingested_at within lookback_days of the newest ingest -> a bulk backfill of 2019 history
---     loaded after the replay (whose event_date is "now") would otherwise never be picked up.
+-- Grain: one event. Incremental MERGE on event_id, re-processing the last lookback_days of
+-- EACH source (late events merged into Silver after the fact are picked up).
+-- The anchor is per source_system because replay rows sit on "now" and bulk rows on
+-- 2019-10..2020-04: one global max(event_date) would skip a bulk backfill loaded after the
+-- replay, and a filter on ingested_at re-reads the whole backfill (all rows share one
+-- ingest timestamp) and exceeds Trino's per-node memory.
 {{ config(
     materialized='incremental',
     incremental_strategy='merge',
@@ -32,12 +33,8 @@ left join {{ ref('dim_product') }} as p
     and e.event_time >= p.valid_from
     and (p.valid_to is null or e.event_time < p.valid_to)
 {% if is_incremental() %}
-where e.event_date >= (
-    select coalesce(max(event_date), date '1970-01-01') - interval '{{ var("lookback_days") }}' day
-    from {{ this }}
-)
-   or e.ingested_at >= (
-    select coalesce(max(ingested_at), timestamp '1970-01-01 00:00:00') - interval '{{ var("lookback_days") }}' day
-    from {{ this }}
-)
+where e.event_date >= coalesce(
+    (select max(t.event_date) from {{ this }} as t where t.source_system = e.source_system),
+    date '1970-01-01'
+) - interval '{{ var("lookback_days") }}' day
 {% endif %}

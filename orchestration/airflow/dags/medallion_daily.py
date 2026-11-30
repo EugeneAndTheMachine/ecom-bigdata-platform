@@ -17,7 +17,10 @@ with DAG(
     dag_id="medallion_daily",
     description="Bronze -> Silver -> Gold for REES46 clickstream (D-1)",
     schedule="0 2 * * *",
-    start_date=pendulum.datetime(2026, 10, 1, tz="UTC"),
+    # must precede the REES46 history (2019-10..2020-04): Airflow creates NO task instances for a
+    # logical date before start_date, so a bulk-history backfill would "succeed" doing nothing.
+    # catchup=False keeps the scheduler from replaying those years on its own.
+    start_date=pendulum.datetime(2019, 10, 1, tz="UTC"),
     catchup=False,
     max_active_runs=1,          # MERGE/replaceWhere are idempotent but not concurrent-safe
     default_args=DEFAULT_ARGS,

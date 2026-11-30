@@ -55,6 +55,10 @@ def build_sessions(events):
 def main(argv: list[str] | None = None) -> int:
     args = parse_ds(argv)
     spark = get_spark(f"silver_sessions_{args.ds}")
+    if not delta_exists(spark, SILVER_EVENTS.path):   # no event has ever reached Silver yet
+        log.warning("silver.events does not exist yet — nothing to sessionize for %s", args.ds)
+        spark.stop()
+        return 0
     events = spark.read.format("delta").load(SILVER_EVENTS.path)
     touched = events.where(F.col("event_date") == args.ds).select("user_session").distinct()
     window_days = day_range(args.ds_date, before=1, after=1)

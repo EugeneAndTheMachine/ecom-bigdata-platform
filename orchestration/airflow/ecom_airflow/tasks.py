@@ -63,7 +63,9 @@ def dbt_task(task_id: str, command: str, select: str | None = None, vars_: str |
         task_id=task_id,
         bash_command=(f"{DBT} {command} --project-dir {DBT_DIR} --profiles-dir {DBT_DIR} "
                       f"--target-path /tmp/dbt/target --log-path /tmp/dbt/logs {sel} {var}"),
-        env={"DBT_PROCESS_DATE": PROCESS_DATE},
+        # no anonymous usage tracking: dbt calls home at start/end of every command, which can
+        # stall a run when the network is flaky (a run hung 46 min before printing a line)
+        env={"DBT_PROCESS_DATE": PROCESS_DATE, "DBT_SEND_ANONYMOUS_USAGE_STATS": "False"},
         append_env=True,
         **kwargs,
     )

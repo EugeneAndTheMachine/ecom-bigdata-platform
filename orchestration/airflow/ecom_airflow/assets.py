@@ -2,5 +2,7 @@
 from airflow.sdk import Asset
 
 SILVER_EVENTS = Asset("s3a://lakehouse/silver/events")
-GOLD_MARTS = Asset("trino://trino:8080/delta/gold")
+# Location dbt writes Gold to (macros/gold_location.sql). Not a trino:// URI: the Trino
+# provider rejects trino:// assets that do not name catalog/schema/TABLE.
+GOLD_MARTS = Asset("s3a://lakehouse/gold")
 ML_RECS = Asset("s3a://lakehouse/ml/user_recs")

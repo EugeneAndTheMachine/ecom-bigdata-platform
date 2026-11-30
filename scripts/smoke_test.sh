@@ -4,6 +4,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 set -a; . ./.env; set +a
+# Git Bash on Windows rewrites container paths like /opt/kafka/... into C:/Program Files/Git/...
+export MSYS_NO_PATHCONV=1
 
 PASS=0; FAIL=0
 ok()   { echo "  [OK]   $1"; PASS=$((PASS+1)); }

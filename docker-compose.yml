@@ -337,6 +337,7 @@ services:
         --conf spark.driver.host=spark-streaming
         --conf spark.driver.memory=$${SPARK_DRIVER_MEMORY}
         --conf spark.executor.memory=$${SPARK_EXECUTOR_MEMORY}
+        --conf spark.cores.max=$${STREAMING_MAX_CORES:-2}
         /opt/app/pipelines/streaming/run.py --jobs $${STREAMING_JOBS}
     ports: ["${SPARK_DRIVER_UI_PORT}:4040"]
     depends_on:

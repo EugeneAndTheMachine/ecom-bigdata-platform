@@ -556,7 +556,7 @@ State mỗi `user_session`: `(user_id, n_views, n_carts, n_removes, n_purchases,
 
 - Mỗi micro-batch: cập nhật state, emit row `kind='update'` ⇒ Redis `session:{id}` (HASH, TTL 1h) — chính là **feature online** cho API (§9.5).
 - Timeout = `last_event_time + 30'` theo **event time** (`setTimeoutTimestamp`, luôn > watermark hiện tại). Khi watermark vượt timeout ⇒ `hasTimedOut` ⇒ nếu `cart_items > 0 and n_purchases == 0` ⇒ emit `kind='abandon'` ⇒ Kafka `alerts.cart_abandon` + ClickHouse; state bị xóa.
-- Vì dùng event time, khi replay nhanh (`REPLAY_SPEED=10`) 30 phút dữ liệu trôi qua trong 3 phút thực ⇒ alert xuất hiện sớm tương ứng — đúng ngữ nghĩa.
+- Ở `REPLAY_TIME_MODE=shift`, producer nén **khoảng cách** giữa các event theo `REPLAY_SPEED` nhưng `event_time` vẫn chạy theo đồng hồ thực (watermark ≈ now − 2'). Vì vậy timeout 30' là 30 phút **thực** sau event cuối của session: session/alert bỏ giỏ đầu tiên chỉ xuất hiện sau ≈ 32' kể từ lúc bắt đầu replay. Muốn demo nhanh: giảm `CART_ABANDON_TIMEOUT_MINUTES` (session_state). `sessionization` dùng gap cố định 30'. Hệ quả phụ: gap gốc giữa 2 event trong session bị chia cho `REPLAY_SPEED`, nên session dài hơn so với dữ liệu gốc.
 - `sessionization` (session_window) là bản "báo cáo" cho session đã đóng; `session_state` là bản "hành động" (alert + feature). Hai cách cho cùng câu hỏi để so sánh trong báo cáo.
 
 Đã kiểm chứng local (Spark 3.5.5 + Java 17 + pyarrow 17/18): `session_state` chạy với nguồn file streaming, emit đúng `cart_items`, `last_category`.

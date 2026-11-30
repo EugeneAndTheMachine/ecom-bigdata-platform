@@ -22,7 +22,7 @@ from ecom_common.log import get_logger
 from ecom_common.spark import get_spark
 from ecom_common.tables import GOLD_RECONCILIATION, SILVER_EVENTS
 from ecom_common.transforms import funnel_aggs
-from pipelines.batch.utils import overwrite_partition, parse_ds
+from pipelines.batch.utils import delta_exists, overwrite_partition, parse_ds
 from pipelines.streaming.sinks.clickhouse import query_df
 
 log = get_logger("reconciliation")
@@ -47,6 +47,9 @@ def stream_side(s, ds: str) -> pd.DataFrame:
         SELECT toHour(event_time) AS hour, count() AS enriched_purchases
         FROM {s.serving.clickhouse_db}.rt_purchases FINAL
         WHERE toDate(event_time) = '{ds}' GROUP BY hour""")
+    # clickhouse-connect returns a frame WITHOUT columns when no row matches (e.g. a history day)
+    funnel = funnel.reindex(columns=["hour", "views", "carts", "purchases", "revenue"])
+    purchases = purchases.reindex(columns=["hour", "enriched_purchases"])
     return funnel.merge(purchases, on="hour", how="outer")
 
 
@@ -110,6 +113,10 @@ def main(argv: list[str] | None = None) -> int:
                                            p.add_argument("--fail-above", type=float, default=1.0)))
     s = get_settings()
     spark = get_spark(f"reconciliation_{args.ds}")
+    if not delta_exists(spark, SILVER_EVENTS.path):
+        log.warning("silver.events does not exist yet — nothing to reconcile for %s", args.ds)
+        spark.stop()
+        return 0
     result = compare(batch_side(spark, args.ds), stream_side(s, args.ds), args.ds, args.warn_above,
                      stream_started_at(s))
     if result.empty:

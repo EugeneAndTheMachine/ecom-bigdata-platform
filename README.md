@@ -51,7 +51,7 @@ make smoke                # kiểm tra end-to-end
 ## Tài liệu
 
 - **[docs/IMPLEMENTATION_GUIDE.md](docs/IMPLEMENTATION_GUIDE.md)** — hướng dẫn triển khai chi tiết từng flow, data contract, vận hành, roadmap nhóm.
-- [docs/adr/](docs/adr/) — các quyết định kiến trúc (scope REES46, Delta path-based, định nghĩa order, Airflow 3 + dbt).
+- [docs/adr/](docs/adr/) — các quyết định kiến trúc (scope REES46, Delta path-based, định nghĩa order, Airflow 3 + dbt, thu gọn phạm vi cho môn học).
 
 ## Cấu trúc repo (rút gọn)
 

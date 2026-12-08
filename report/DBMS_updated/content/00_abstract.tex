@@ -1,0 +1,23 @@
+\section*{Abstract}
+\addcontentsline{toc}{section}{Abstract}
+
+An online store records every view, cart action and purchase of its visitors. Some decisions
+based on these events must be taken within seconds, such as reacting to an abandoned cart or a
+burst of bot traffic, while others need months of accurate history, such as revenue reporting
+and the analysis of price changes. This report presents a big data platform that supports both
+kinds of decisions on the REES46 behavioural dataset, which contains about 285 million events.
+The platform follows the Lambda architecture. A replay producer turns the CSV files into an Avro
+event stream on Apache Kafka. In the speed layer, Spark Structured Streaming computes the
+conversion funnel, trending products, cart-abandonment alerts, bot alerts and live revenue every
+10 seconds and stores them in ClickHouse. In the batch layer, Spark and dbt on Trino refine the
+same events into Bronze, Silver and Gold Delta Lake tables on MinIO, with a data quality gate, a
+type 2 product dimension and a star schema. Airflow schedules the batch jobs, and Grafana and
+Apache Superset present the results. A reconciliation job compares the two layers hour by hour.
+On 1 to 3 October 2019, the batch layer reproduced the daily revenue of the source files exactly
+and passed all 54 dbt tests. In a replay with injected faults, the speed layer flagged 268 users
+as bots with a precision of 99.3\%. The machine learning layer, which covers customer
+segmentation and product recommendation, is left as future work.
+
+\vspace{1em}
+\noindent\textbf{Keywords:} big data, Lambda architecture, lakehouse, Delta Lake, Apache Kafka,
+Spark Structured Streaming, business intelligence, e-commerce clickstream.

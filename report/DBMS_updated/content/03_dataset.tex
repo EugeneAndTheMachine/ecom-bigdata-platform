@@ -1,0 +1,314 @@
+\section{Dataset and Preprocessing}
+\label{sec:03_dataset}
+\begingroup
+\setlength{\emergencystretch}{2em}
+
+This chapter describes the REES46 dataset, its quality problems, and the preprocessing that
+turns raw events into the validated Silver tables used by every analysis. Preprocessing runs
+in two places: \emph{online} in the producer and the speed layer, and \emph{offline} in the
+batch layer between Bronze and Silver. Both use the same definitions from a shared library.
+
+% ============================================================================
+\subsection{Dataset Description}
+\label{sec:03_description}
+
+\paragraph{Source.} The dataset is \emph{eCommerce behavior data from multi category store},
+published on Kaggle by REES46 Open CDP~\cite{rees46_kaggle}. It records the behaviour of the
+visitors of a large multi-category online store from October 2019 to April 2020, about
+285 million events in total, one CSV file per month. Kaggle hosts the October and November 2019
+files (about 42 million rows / 5.3~GB and 67 million rows / 8.4~GB of uncompressed CSV); the
+later months are linked from the dataset page. The project downloads the files with
+\texttt{scripts/download\_rees46.sh} and stores them gzip-compressed in \texttt{data/raw}.
+
+\paragraph{Schema.} Each row is one event with the nine columns of
+Table~\ref{tab:03_schema}.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm} >{\raggedright\arraybackslash}p{2.1cm} >{\raggedright\arraybackslash}p{4.2cm} X@{}}
+\toprule
+\textbf{Column} & \textbf{Type} & \textbf{Example} & \textbf{Description and particularities} \\
+\midrule
+\texttt{event\_time} & string & \texttt{2019-10-01 00:00:00 UTC} & Time of the event in UTC, with a literal \texttt{UTC} suffix that standard parsers reject \\
+\texttt{event\_type} & string & \texttt{view} & One of \texttt{view}, \texttt{cart}, \texttt{remove\_from\_cart}, \texttt{purchase}; \texttt{remove\_from\_cart} only appears in some months \\
+\texttt{product\_id} & integer & \texttt{44600062} & Product identifier \\
+\texttt{category\_id} & 64-bit integer & \texttt{2103807459595387724} & Category identifier; exceeds the 32-bit range \\
+\texttt{category\_code} & string, nullable & \texttt{electronics.smartphone} & Dot-separated category path (up to three levels); often missing \\
+\texttt{brand} & string, nullable & \texttt{shiseido} & Brand name; often missing, inconsistent letter case \\
+\texttt{price} & double & \texttt{35.79} & Price of the product at the time of the event; can be 0 and changes over time for the same product \\
+\texttt{user\_id} & integer & \texttt{541312140} & Permanent user identifier \\
+\texttt{user\_session} & UUID string & \texttt{72d76fde-\ldots} & Session identifier; changes when the user returns after a long pause \\
+\bottomrule
+\end{tabularx}
+\caption{Schema of the REES46 event files.}
+\label{tab:03_schema}
+\end{table}
+
+\paragraph{Semantics and limitations.} The dataset only contains behavioural events. There is
+no order table, no order identifier and no quantity: each \texttt{purchase} event is one
+purchased item. The project therefore defines an \emph{order} as all purchase events of one
+session on one calendar day, with identifier \texttt{order\_id = user\_session \# event\_date}
+(ADR-0003). Revenue is the sum of the prices of purchase events, and AOV is revenue divided by
+the number of orders; it is an approximation because a session may contain several separate
+checkouts. The dataset has no cost price, no customer demographics and no geography.
+
+\paragraph{Development sample.} Working on a full month during development is slow, so
+\texttt{scripts/make\_sample.py} builds a small sample. It keeps 1\% of the \emph{sessions}
+(not of the rows) of the first three days, selected by hashing \texttt{user\_session}. Sampling
+whole sessions keeps funnels and sessions complete, so conversion and cart-abandonment metrics
+remain meaningful, and hashing makes the sample identical on every run.
+
+% ============================================================================
+\subsection{Exploratory Data Analysis}
+\label{sec:03_eda}
+
+The exploratory analysis is run with the notebook \texttt{notebooks/01\_eda\_rees46.ipynb} on
+Spark. It measures the properties that drive the preprocessing rules:
+the distribution of event types, the missing-value rate of every column, the length of sessions,
+the session conversion rate, the price distribution and the distribution of events and
+purchases per top-level category.
+
+% ============================================================================
+\subsection{Data Quality Issues and Their Handling}
+\label{sec:03_issues}
+
+Table~\ref{tab:03_issues} lists the data quality problems found in the dataset or introduced by
+the streaming pipeline, how each one is handled, and where the handling is implemented.
+
+\begingroup
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{2.9cm} >{\raggedright\arraybackslash}p{6.5cm} >{\raggedright\arraybackslash}p{5.0cm}@{}}
+\toprule
+\textbf{Problem} & \textbf{Handling} & \textbf{Implementation} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Problem} & \textbf{Handling} & \textbf{Implementation} \\
+\midrule
+\endhead
+\texttt{event\_time} with a \texttt{UTC} suffix &
+Parsed with an explicit format (producer) or after removing the suffix (bulk load); all Spark
+sessions run in UTC &
+\texttt{producer/reader.py}, \texttt{batch/bulk\_backfill.py} \\
+\texttt{category\_id} larger than 32 bits &
+Read and stored as a 64-bit integer (\texttt{long}) everywhere &
+\texttt{producer/reader.py}, Avro schema \\
+Rows slightly out of time order &
+Re-sorted by \texttt{event\_time} inside each 32~MB read block (the files are otherwise ordered) &
+\texttt{producer/reader.py} \\
+Missing \texttt{category\_code} &
+Split into \texttt{category\_l1/l2/l3}; a missing level becomes \texttt{unknown}; the code is
+lower-cased and trimmed &
+\texttt{ecom\_common/transforms.py} \\
+Missing or inconsistent \texttt{brand} &
+\texttt{lower(trim(brand))}; a missing value becomes \texttt{unknown} &
+\texttt{normalize\_brand()} in \texttt{transforms.py} \\
+Invalid records (unknown event type, negative price, missing session or identifiers) &
+Rejected by the producer and sent to the dead-letter topic with a reason; records Spark cannot
+decode are also sent to the dead-letter topic; rows failing a Silver check go to quarantine &
+\texttt{producer/transform.py}, \texttt{streaming/common.py}, \texttt{quality/checks.py} \\
+Duplicate events (duplicate rows in the source, replay duplicates, duplicate files after a
+Kafka Connect restart) &
+Deterministic \texttt{event\_id} = SHA-256 of the natural key (\texttt{user\_session},
+\texttt{event\_time}, \texttt{product\_id}, \texttt{event\_type}); the speed layer drops repeated
+identifiers within the watermark; Silver keeps one row per natural key and merges insert-only &
+\texttt{producer/transform.py}, \texttt{streaming/common.py}, \texttt{batch/silver\_events.py} \\
+Late events &
+Speed layer: ignored after a 2-minute watermark. Batch: Bronze is partitioned by arrival date, so
+the event is processed on the day it arrived and merged into its own \texttt{event\_date} in
+Silver, flagged \texttt{arrived\_late} &
+\texttt{streaming/common.py}, \texttt{batch/silver\_events.py} \\
+Bot traffic &
+Online: z-score of events per user in 10-second windows. Offline: more than 60 events per user
+in one minute. The union is stored in \texttt{silver.bot\_users}; events are flagged
+\texttt{is\_bot}, kept in Silver for audit, excluded from Gold and from the product snapshot &
+\texttt{streaming/jobs/bot\_detection.py}, \texttt{batch/silver\_events.py} \\
+Price changing over time for the same product &
+Product dimension kept as SCD Type 2 with daily validity intervals &
+\texttt{batch/silver\_products\_scd2.py} \\
+Sessions crossing midnight &
+Sessions touched on day D are recomputed from events of days D-1 to D+1 &
+\texttt{batch/silver\_sessions.py} \\
+No order identifier or quantity &
+Order = purchase events of one session on one day; one purchase event = one order line &
+ADR-0003, \texttt{fact\_order\_items.sql} \\
+Two timelines (replay at the current date, bulk history in 2019 and 2020) &
+Every row carries \texttt{\_source} (\texttt{kafka\_connect} or \texttt{bulk\_csv}); a re-run of
+one timeline never overwrites the other; reconciliation uses replayed rows only &
+\texttt{batch/bronze\_load.py}, \texttt{batch/bulk\_backfill.py}, \texttt{batch/reconciliation.py} \\
+\bottomrule
+\caption{Data quality problems, their handling and their implementation.}
+\label{tab:03_issues}\\
+\end{longtable}
+\endgroup
+
+Zero prices are kept: the validity range of the price is $[0, 100\,000]$, because a free item is
+a legitimate event and only negative prices are certainly wrong.
+
+% ============================================================================
+\subsection{Preprocessing Pipeline}
+\label{sec:03_pipeline}
+
+\subsubsection{Ingestion-time validation (producer)}
+
+The replay producer reads the monthly CSV file in 32~MB blocks with PyArrow, so memory use is
+constant whatever the size of the file. For each row it:
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item validates the event type, the price, the session and the identifiers, and sends an
+        invalid row to the dead-letter topic \texttt{ecom.clickstream.dlq} with the reason of the
+        rejection (exported as the Prometheus counter \texttt{producer\_events\_dlq\_total});
+  \item shifts \texttt{event\_time} to the present, keeping the original gaps between events
+        divided by the replay speed, and keeps the original value in
+        \texttt{original\_event\_time};
+  \item truncates the timestamp to milliseconds (the precision of the Avro type) and computes the
+        deterministic \texttt{event\_id};
+  \item serializes the record in Avro against the schema registered in Schema Registry; a record
+        that does not match the schema is also sent to the dead-letter topic.
+\end{enumerate}
+
+An optional chaos module (\texttt{CHAOS\_ENABLED}) injects controlled defects to test the
+pipeline: late events held back for 240~seconds (longer than the watermark), duplicates with
+the same \texttt{event\_id}, and bursts of 50 to 200 views in 10~seconds from synthetic users.
+Every injected record carries a \texttt{chaos\_tag}, which serves as ground truth for the
+evaluation.
+
+\subsubsection{Online preprocessing (speed layer)}
+
+Every streaming query starts with the same cleaning stage (\texttt{clean\_events()}):
+\begin{enumerate}[leftmargin=1.5em]
+  \item decode the Confluent Avro message in \emph{permissive} mode: a message that cannot be
+        decoded becomes \texttt{NULL} instead of stopping the stream;
+  \item check validity (decoded, accepted event type, non-negative price, session present);
+        invalid messages are sent to the dead-letter topic by a dedicated query;
+  \item normalize the brand and derive the three category levels;
+  \item declare a 2-minute watermark on \texttt{event\_time};
+  \item drop repeated \texttt{event\_id} values with \texttt{dropDuplicatesWithinWatermark},
+        which forgets an identifier once the watermark has passed it, so the deduplication state
+        does not grow without bound.
+\end{enumerate}
+
+\subsubsection{Offline preprocessing (Bronze to Silver)}
+
+\paragraph{Bronze.} The daily job \texttt{bronze\_load.py} reads the files that Kafka Connect
+wrote for the day and stores them unchanged in \texttt{bronze.clickstream}, adding lineage
+columns: \texttt{\_source}, \texttt{\_kafka\_partition}, \texttt{\_kafka\_offset},
+\texttt{\_kafka\_ts}, \texttt{\_landing\_file} and \texttt{\_ingest\_ts}. The write replaces only
+the replayed rows of that ingestion date, so the job can be re-run safely and never touches the
+rows loaded by the bulk job. The bulk job \texttt{bulk\_backfill.py} loads a monthly CSV file
+directly into the same table with \texttt{\_source = 'bulk\_csv'}, the original timestamps and
+the same deterministic \texttt{event\_id} formula.
+
+\paragraph{Data quality gate.} \texttt{silver\_events.py} then applies the eight row-level checks
+of Table~\ref{tab:03_dq_checks}. Each row receives the list of the checks it fails. Failing rows
+are written to a quarantine table, the number of failures per check is stored in
+\texttt{silver.dq\_results}, and if more than 5\% of the rows of the day are invalid the job
+raises an error: the Airflow task fails and the Gold layer is not rebuilt on bad data.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.3cm} X@{}}
+\toprule
+\textbf{Check} & \textbf{A row is valid when} \\
+\midrule
+\texttt{event\_id\_not\_null} & \texttt{event\_id IS NOT NULL} \\
+\texttt{event\_time\_not\_null} & \texttt{event\_time IS NOT NULL} \\
+\texttt{event\_time\_in\_range} & \texttt{event\_time} is between 2019-01-01 and one day after the current time (REES46 starts in October 2019; a future time indicates clock skew or a faulty replay) \\
+\texttt{event\_type\_accepted} & \texttt{event\_type} is one of the four accepted values \\
+\texttt{product\_id\_positive} & \texttt{product\_id > 0} \\
+\texttt{user\_id\_positive} & \texttt{user\_id > 0} \\
+\texttt{user\_session\_not\_null} & the session is present and not empty \\
+\texttt{price\_in\_range} & \texttt{price} is between 0 and 100\,000 \\
+\bottomrule
+\end{tabularx}
+\caption{Row-level checks of the Bronze-to-Silver data quality gate.}
+\label{tab:03_dq_checks}
+\end{table}
+
+\paragraph{Conformance.} Valid rows are conformed: brand normalized, category code lower-cased
+and split into three levels, \texttt{event\_date} and \texttt{event\_hour} derived, and
+\texttt{arrived\_late} set when the event reached Kafka more than one watermark (2 minutes) after
+it happened.
+
+\paragraph{Bot flagging.} Bot users are the union of the users flagged online by the speed layer
+(read from \texttt{bronze.alerts\_bot}) and the users found by the offline rule (more than 60
+events in one minute). They are merged into \texttt{silver.bot\_users} per user and day, and the
+events of these users receive \texttt{is\_bot = true}. Bot events are not deleted: they stay in
+Silver for audit and for the reconciliation (the speed layer counts them too), and the Gold layer
+excludes them.
+
+\paragraph{Deduplication and merge.} Within the batch, one row is kept per natural key (the
+earliest ingested). The rows are then merged into \texttt{silver.events} on the natural key:
+new rows are inserted, an existing row is never duplicated, and only its bot flag can be raised.
+The merge only scans the event dates present in the batch, so a late event is inserted into the
+partition of the day it happened.
+
+\subsubsection{Derived Silver tables}
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{\texttt{silver.sessions}} aggregates each session: start and end, duration,
+        numbers of events, views, carts, removals and purchases, net cart value, revenue,
+        distinct products and categories, main and last category, first purchase time, and the
+        flags \texttt{converted} and \texttt{cart\_abandoned}. It uses the same definitions as
+        the online session state of the speed layer (for example, net cart value = value added
+        minus value removed), so a session means the same thing in both layers.
+  \item \textbf{\texttt{silver.products\_scd2}} keeps the history of price, brand and category of
+        each product. Each day, the last observed attributes of each product (human traffic
+        only) are hashed; when the hash differs from the current version, a single atomic MERGE
+        closes the current version (\texttt{valid\_to} = day) and opens a new one
+        (\texttt{valid\_from} = day, \texttt{is\_current} = true). Because each version depends
+        on the previous one, days must be processed in order (\texttt{depends\_on\_past} in
+        Airflow).
+\end{itemize}
+
+\subsubsection{One definition for both layers}
+
+A recurrent problem of the Lambda architecture is that the speed layer and the batch layer
+compute slightly different things, so their results cannot be compared. The project avoids this
+by placing every shared definition in the library \texttt{libs/ecom\_common}, imported by both
+the streaming jobs and the batch jobs: category parsing, brand normalization, funnel
+aggregates, event weights (view 1, cart 3, purchase 5), the natural key and the
+\texttt{event\_id} formula. The producer cannot import
+this library, so it repeats the \texttt{event\_id} formula, and a unit test checks that the
+Python and Spark implementations produce the same identifier and that both layers remove the
+same duplicates.
+
+% ============================================================================
+\subsection{Preprocessing Results}
+\label{sec:03_results}
+
+The medallion flow has been executed end to end through Airflow on REES46 data of 1 to 3
+October 2019. Bronze, Silver and Gold were built for the three days, the data quality gate found
+no invalid row, and the 54 dbt tests passed. As an end-to-end check of the preprocessing, we
+compared the daily revenue in \texttt{gold.fact\_orders} with the sum of the prices of the
+purchase events computed directly from the source CSV. Table~\ref{tab:03_revenue} shows that the
+two are equal for the three days, so cleaning, deduplication and bot filtering did not lose or
+add purchases.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lr@{}}
+\toprule
+\textbf{Day} & \textbf{Revenue in \texttt{gold.fact\_orders} (USD)} \\
+\midrule
+2019-10-01 & 6,275,579.06 \\
+2019-10-02 & 6,213,628.53 \\
+2019-10-03 & 6,233,782.98 \\
+\bottomrule
+\end{tabular}
+\caption{Daily revenue in the Gold layer for 1 to 3 October 2019. Each value equals the revenue
+computed from the source CSV.}
+\label{tab:03_revenue}
+\end{table}
+
+The backfill of 4 to 7 October 2019 loaded 5\,266\,439 rows into Bronze and Silver, but the Gold
+build for these days failed for lack of memory in Trino (Section~\ref{sec:04_threads}).
+
+\endgroup

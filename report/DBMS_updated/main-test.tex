@@ -1,0 +1,36 @@
+\documentclass[a4paper]{article}
+\input{style/include.tex}
+
+\begin{document}
+\selectlanguage{english}
+\input{style/header_footer.tex}
+\input{style/cover.tex}
+
+% --- Front matter
+\pagenumbering{roman}
+
+% --- Member contributions: after the cover
+\section*{Team Member Contributions}
+\input{style/member.tex}
+\clearpage
+
+% --- Table of contents
+\tableofcontents
+\clearpage
+
+% --- Main report
+\pagenumbering{arabic}
+\input{content/content.tex}
+
+% --- References
+\phantomsection
+\addcontentsline{toc}{section}{References}
+\bibliographystyle{unsrt}
+\bibliography{style/concurrency_refs}
+\clearpage
+
+% --- Appendices
+\appendix
+\input{content/appendices.tex}
+
+\end{document}

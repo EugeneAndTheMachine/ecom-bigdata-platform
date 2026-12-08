@@ -1,0 +1,267 @@
+\section{Technical Stacks}
+\label{sec:06_tech}
+\begingroup
+\setlength{\emergencystretch}{2em}
+
+This chapter lists the technologies of the platform with their versions and the reason for
+each choice, explains briefly how the main ones work, and describes how the components
+communicate and how the platform is deployed. All versions are pinned in one file
+(\texttt{.env.example}), so the platform is rebuilt with exactly the same components on every
+machine.
+
+% ============================================================================
+\subsection{Technology Stack Overview}
+\label{sec:06_overview}
+
+Figure~\ref{fig:06_stack} places the technologies in the layers of the architecture and
+Table~\ref{tab:06_stack} gives their versions and roles.
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    layer/.style={draw, fill=gray!15, minimum width=3.0cm, minimum height=0.95cm,
+                  font=\small\bfseries, align=center},
+    tech/.style={draw, fill=white, minimum width=10.6cm, minimum height=0.95cm,
+                 font=\small, align=center},
+    side/.style={draw, fill=blue!8, minimum width=1.9cm, minimum height=5.60cm,
+                 font=\small, align=center}
+]
+  \node[layer] at (0, 4.65) {Consumption};
+  \node[tech]  at (7.0, 4.65) {Grafana 11.6, Apache Superset 4.1, JupyterLab 4.2};
+  \node[layer] at (0, 3.60) {Serving};
+  \node[tech]  at (7.0, 3.60) {ClickHouse 25.3 (real time), Redis 7.4 (online state), Trino 476 (lakehouse SQL)};
+  \node[layer] at (0, 2.55) {Processing};
+  \node[tech]  at (7.0, 2.55) {Spark 3.5.5 Structured Streaming and batch, dbt-trino 1.9};
+  \node[layer] at (0, 1.50) {Storage};
+  \node[tech]  at (7.0, 1.50) {MinIO (S3), Delta Lake 3.3.2, Hive Metastore 4.0.0, PostgreSQL 16};
+  \node[layer] at (0, 0.45) {Ingestion};
+  \node[tech]  at (7.0, 0.45) {Python replay producer, Kafka 3.9.1 (KRaft), Schema Registry, Kafka Connect 7.9.1};
+  \node[side]  at (13.45, 2.55) {Orchestration\\[2pt]Airflow\\3.3.0};
+  \node[side]  at (15.45, 2.55) {Observability\\[2pt]Prometheus,\\kafka-exporter,\\Kafka UI};
+  \node[draw, fill=gray!25, minimum width=17.4cm, minimum height=0.8cm, font=\small, align=center]
+       at (7.95, -0.55) {Infrastructure: Docker Compose (profiles), Python 3.11, OpenJDK 17};
+\end{tikzpicture}}
+\caption{Technology stack of the platform, by architectural layer.}
+\label{fig:06_stack}
+\end{figure}
+
+\begingroup
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{2.2cm} >{\raggedright\arraybackslash}p{3.9cm} >{\raggedright\arraybackslash}p{8.2cm}@{}}
+\toprule
+\textbf{Role} & \textbf{Technology (version)} & \textbf{Reason for the choice} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Role} & \textbf{Technology (version)} & \textbf{Reason for the choice} \\
+\midrule
+\endhead
+Event backbone & Apache Kafka 3.9.1, KRaft mode &
+Durable, partitioned event log that decouples the producer from its consumers and lets each
+consumer read at its own pace; KRaft removes the separate ZooKeeper service. \\
+Schema contract & Confluent Schema Registry 7.9.1, Avro &
+Central schema with BACKWARD compatibility: a producer cannot publish a change that breaks
+existing consumers; Avro is compact and typed. \\
+Landing & Kafka Connect 7.9.1 with the S3 sink connector &
+Writes every topic to object storage without custom code, partitioned by arrival hour, with
+Kafka offsets added for lineage. \\
+Replay producer & Python 3.11, PyArrow 17, confluent-kafka 2.6.1 &
+Streams multi-gigabyte CSV files in blocks with constant memory; idempotent Kafka producer;
+Prometheus metrics. \\
+Processing engine & Apache Spark 3.5.5 (PySpark, Structured Streaming) &
+One engine and one language for streaming and batch; event-time windows,
+watermarks, stateful processing and a RocksDB state store; Delta Lake support. \\
+Object storage & MinIO (S3 API) &
+S3-compatible storage that runs locally; separates storage from compute; holds the landing
+zone, the lakehouse and the streaming checkpoints. \\
+Table format & Delta Lake 3.3.2 &
+ACID transactions, MERGE and \texttt{replaceWhere} for idempotent re-runs, time travel; the
+version compatible with Spark 3.5 (ADR-0002). \\
+Metastore & Hive Metastore 4.0.0 on PostgreSQL 16 &
+Catalog through which Trino finds the Delta tables written by Spark. \\
+Lakehouse SQL engine & Trino 476 &
+Distributed SQL over Delta tables for dbt, Superset and ad-hoc queries; native S3 access and
+registration of existing Delta tables. \\
+Gold transformations & dbt-core $\geq$ 1.10, dbt-trino 1.9.0 &
+Gold models written as versioned SQL with dependencies, incremental models and data tests run
+in the same command. \\
+Real-time OLAP & ClickHouse 25.3 LTS &
+Columnar engine with sub-second aggregation for the real-time dashboard;
+\texttt{ReplacingMergeTree} makes the speed-layer sinks idempotent. \\
+Online key-value store & Redis 7.4 &
+Sub-millisecond reads of online state (live sessions, trending products, bot flags). The speed
+layer writes it; the serving component that will read it is future work. \\
+Orchestration & Apache Airflow 3.3.0 (LocalExecutor) &
+Scheduled DAGs with retries, backfill and data-aware scheduling (Assets); Spark jobs submitted
+with \texttt{SparkSubmitOperator} (ADR-0004). \\
+Dashboards & Grafana 11.6.0, Apache Superset 4.1.2 &
+Grafana for operational real-time monitoring on ClickHouse and Prometheus; Superset for
+analytical dashboards on Trino and ClickHouse. \\
+Monitoring & Prometheus 2.55.1, kafka-exporter 1.8.0, Kafka UI &
+Collects producer, Spark, MinIO and Kafka metrics (message rate, consumer lag). \\
+Exploration & JupyterLab 4.2.5 &
+Notebook environment with Spark for exploratory analysis. \\
+Deployment & Docker Compose (profiles) &
+The whole platform is started with one command; profiles start only the parts needed. \\
+Quality of code & pytest, Ruff, GitHub Actions &
+Unit tests, lint, validation of the Compose file, \texttt{dbt parse} and DAG import tests on
+every pull request. \\
+\bottomrule
+\caption{Technologies used, with versions and reasons for the choice.}
+\label{tab:06_stack}\\
+\end{longtable}
+\endgroup
+
+% ============================================================================
+\subsection{Working Principles of the Main Technologies}
+\label{sec:06_background}
+
+This section explains the working principle of the main technologies, as far as it matters for
+the design of the platform.
+
+\paragraph{Apache Kafka.} Kafka stores messages in \emph{topics}, each split into
+\emph{partitions}; a partition is an append-only log in which every message has an increasing
+offset~\cite{kreps2011}. Producers append messages; consumers read them and record the offset
+they have reached, so several independent consumers (here Spark and Kafka Connect) can read the
+same topic. Messages with the same key always go to the same partition and keep their order.
+The clickstream topic has 12 partitions and uses \texttt{user\_session} as key, so all events of a
+session stay in order in one partition; the number of partitions is also the maximum parallelism
+of a consumer. The producer runs with \texttt{enable.idempotence=true} and \texttt{acks=all}, so a
+retried send never creates a duplicate in the log.
+
+\paragraph{Schema Registry and Avro.} Avro is a compact binary format whose messages are only
+readable with their schema. The producer registers the schema in Schema Registry and prefixes
+each message with a magic byte and the 4-byte schema identifier (the \emph{Confluent wire
+format}); Spark strips these 5 bytes before decoding. The registry enforces BACKWARD
+compatibility: a new schema version may only add fields with a default value, so consumers using
+the new schema can still read old messages. An incompatible change requires a new topic
+(\texttt{.v2}).
+
+\paragraph{Apache Spark and Structured Streaming.} Spark distributes the processing of a
+DataFrame over executors~\cite{zaharia2016}. Structured Streaming treats a stream as a table that
+grows continuously and runs the same DataFrame query on each new \emph{micro-batch}, here every
+10~seconds~\cite{armbrust2018}. Offsets and the state of aggregations are saved in a checkpoint on
+MinIO, so a restarted query continues where it stopped. State is kept in RocksDB, on local disk
+rather than in the JVM heap, so large state does not exhaust memory. Each query writes through
+\texttt{foreachBatch}, which hands every micro-batch to custom code that writes to ClickHouse,
+Redis or Kafka.
+
+\paragraph{Delta Lake on MinIO.} A Delta table is a directory of Parquet files plus a transaction
+log. Each commit adds a JSON entry that lists the files added and removed; readers use the latest
+committed entry, which gives atomic commits and snapshot isolation on an object store that has no
+transactions of its own~\cite{armbrust2020delta}. Older entries allow time travel.
+\texttt{OPTIMIZE} rewrites many small files into fewer large ones, and Z-ordering clusters rows by
+chosen columns (for example \texttt{user\_id}, \texttt{product\_id}) so that per-file statistics
+skip more files at query time. Spark reads and writes Delta tables \emph{by path}; Trino registers
+the same paths in the Hive Metastore (ADR-0002).
+
+\paragraph{Trino and dbt.} Trino is a distributed SQL engine that queries data where it is stored
+through connectors; its Delta Lake connector reads the transaction log and the Parquet files on
+MinIO. dbt compiles SQL \texttt{SELECT} models into tables or views, orders them by their
+dependencies and runs tests (uniqueness, non-null values, accepted values, referential integrity,
+custom tests) in the same \texttt{dbt build} command; a failing test stops the build.
+
+\paragraph{ClickHouse.} ClickHouse is a column-oriented database: aggregating one column reads
+only that column, compressed. Tables of the \texttt{MergeTree} family store data sorted by an
+\texttt{ORDER BY} key. A \texttt{ReplacingMergeTree} keeps, for rows with the same key, only the
+row with the highest version, during background merges or immediately when queried with
+\texttt{FINAL}. Because the speed-layer tables use the business key (for example
+\texttt{(window\_start, category\_l1)}) as sorting key and the write time as version, a
+micro-batch written twice simply replaces itself.
+
+\paragraph{Redis.} Redis is an in-memory data structure store. The speed layer writes hashes for
+the live sessions, sorted sets for the trending products of each category and a set for the
+users flagged as bots, each with an expiry time, so stale state disappears by itself. A read
+takes well under a millisecond. In this release no component reads these keys; they are kept for
+the recommendation service planned as future work.
+
+\paragraph{Apache Airflow.} Airflow describes a workflow as a directed acyclic graph (DAG) of
+tasks with a schedule. The scheduler starts each task when its upstream tasks have succeeded,
+retries failed tasks and can re-run past dates (backfill). In Airflow 3 a cron schedule runs at
+the end of the period it names, so the daily DAG of 02:00 UTC processes the previous day.
+
+\paragraph{Docker Compose.} Compose describes all containers, their configuration, networks and
+volumes in one YAML file. \emph{Profiles} group services, so a developer can start only the core
+services or the real-time path on a smaller machine.
+
+% ============================================================================
+\subsection{Communication Between Components}
+\label{sec:06_communication}
+
+Table~\ref{tab:06_comm} lists the protocol and the data format of each connection of the
+platform.
+
+\begingroup
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{4.3cm} >{\raggedright\arraybackslash}p{3.9cm} >{\raggedright\arraybackslash}p{6.1cm}@{}}
+\toprule
+\textbf{From $\rightarrow$ to} & \textbf{Protocol} & \textbf{Data format} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{From $\rightarrow$ to} & \textbf{Protocol} & \textbf{Data format} \\
+\midrule
+\endhead
+Producer $\rightarrow$ Schema Registry & HTTP REST & Avro schema (JSON) \\
+Producer $\rightarrow$ Kafka & Kafka protocol (TCP) & Avro in Confluent wire format, key \texttt{user\_session}, LZ4 compression; invalid rows as JSON to the dead-letter topic \\
+Kafka $\rightarrow$ Spark Structured Streaming & Kafka consumer & Avro, decoded with \texttt{from\_avro} \\
+Kafka $\rightarrow$ Kafka Connect $\rightarrow$ MinIO & Kafka consumer, S3 API (HTTP) & Parquet (clickstream), JSON lines (alerts, sessions, dead letters) \\
+Spark $\leftrightarrow$ MinIO & S3A (HTTP) & Delta tables (Parquet + JSON log), checkpoints \\
+Spark $\rightarrow$ ClickHouse & HTTP (clickhouse-connect) & Batched inserts of pandas DataFrames \\
+Spark $\rightarrow$ Redis & Redis protocol (redis-py), pipelined & Hashes, sorted sets, sets \\
+Spark $\rightarrow$ Kafka (alerts) & Kafka protocol & JSON (schema in \texttt{schemas/json/alerts.schema.json}) \\
+Airflow $\rightarrow$ Spark & \texttt{spark-submit}, client mode, \texttt{spark://spark-master:7077} & Python job files with \texttt{--ds} date argument \\
+Airflow / dbt $\rightarrow$ Trino & HTTP (Trino client) & SQL \\
+Trino $\rightarrow$ Hive Metastore & Thrift & Table metadata \\
+Trino $\rightarrow$ MinIO & Native S3 client & Delta tables \\
+Superset $\rightarrow$ Trino & SQLAlchemy (\texttt{trino://}) & SQL \\
+Grafana $\rightarrow$ ClickHouse / Prometheus & ClickHouse native protocol / HTTP & SQL / PromQL \\
+Prometheus $\rightarrow$ services & HTTP scrape (\texttt{/metrics}) & Prometheus text format \\
+\bottomrule
+\caption{Protocols and data formats between the components.}
+\label{tab:06_comm}\\
+\end{longtable}
+\endgroup
+
+% ============================================================================
+\subsection{Deployment}
+\label{sec:06_deployment}
+
+The platform runs as a set of containers defined in \texttt{docker-compose.yml} on one Docker
+network. Custom images are built for Spark (Python 3.11 with PySpark, Delta Lake and the Kafka,
+Avro and S3 libraries baked in), Airflow (with separate virtual environments for dbt and for the
+Spark driver, whose dependencies conflict with Airflow's own), Kafka Connect, the Hive Metastore,
+the producer and Superset. Table~\ref{tab:06_profiles} shows the Compose profiles.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.0cm} X >{\raggedright\arraybackslash}p{4.0cm}@{}}
+\toprule
+\textbf{Profile} & \textbf{Services} & \textbf{Role} \\
+\midrule
+(core) & PostgreSQL, MinIO, Kafka, Schema Registry, Redis, ClickHouse, initialization jobs (buckets, topics, schemas) & Storage and messaging \\
+\texttt{stream} & Kafka Connect, Spark master and worker, Spark streaming application & Landing and speed layer \\
+\texttt{replay} & Clickstream producer & Replay of REES46 \\
+\texttt{batch} & Hive Metastore, Trino, Airflow (API server, scheduler, DAG processor, triggerer) & Batch layer \\
+\texttt{bi} & Grafana, Superset, JupyterLab & Dashboards and exploration \\
+\texttt{ml} & MLflow, Recommend API & Machine learning layer; future work, not used in this report \\
+\texttt{obs} & Prometheus, kafka-exporter, Kafka UI & Monitoring \\
+\bottomrule
+\end{tabularx}
+\caption{Docker Compose profiles of the platform.}
+\label{tab:06_profiles}
+\end{table}
+
+The project documentation recommends about 8~GB of memory for Docker to run the real-time path
+alone (core, stream and replay profiles), about 12~GB to add the batch layer and at least 16~GB
+for the whole platform. Configuration is passed only through environment variables
+(\texttt{.env}), and the development credentials in \texttt{.env.example} must be replaced
+before any shared deployment. In development Kafka runs a single broker with replication
+factor 1; a production deployment would use three brokers with replication factor 3.
+
+\endgroup

@@ -1,0 +1,84 @@
+% main.tex must already contain \appendix before \input{content/appendices.tex}.
+
+\section{Setup and Execution Guide}
+\label{app:setup_execution}
+
+This appendix lists the commands that bring the platform up on one machine and run the
+pipelines in the order used for this report. All commands are targets of the \texttt{Makefile}
+at the root of the repository; \texttt{make help} lists them.
+
+\subsection*{Prerequisites}
+
+\begin{itemize}[leftmargin=1.5em]
+  \item Docker with Docker Compose v2. Docker needs about 8~GB of memory for the real-time path
+        (core, \texttt{stream} and \texttt{replay} profiles), about 12~GB to add the batch layer
+        and at least 16~GB for the whole platform.
+  \item GNU Make, Bash and Python 3.11 on the host.
+  \item A Kaggle API token (\texttt{KAGGLE\_USERNAME} and \texttt{KAGGLE\_KEY} in \texttt{.env})
+        to download the dataset.
+\end{itemize}
+
+\subsection*{Steps}
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}r >{\raggedright\arraybackslash}p{4.3cm} X@{}}
+\toprule
+\textbf{\#} & \textbf{Command} & \textbf{Effect} \\
+\midrule
+1 & \texttt{make init} & Creates \texttt{.env} from \texttt{.env.example} (with a new Airflow Fernet key), creates the data folders and builds the custom images \\
+2 & \texttt{make download} & Downloads the October and November 2019 files from Kaggle into \texttt{data/raw} as \texttt{.csv.gz} \\
+3 & \texttt{make sample} & Builds a 1\% session sample of the first three days in \texttt{data/sample} for quick tests \\
+4 & \texttt{make up-core} & Starts PostgreSQL, MinIO, Kafka, Schema Registry, Redis and ClickHouse, and runs the init jobs (buckets, topics, ClickHouse schema) \\
+5 & \texttt{make up-stream} & Adds Kafka Connect, the Spark cluster and the streaming application (speed layer) \\
+6 & \texttt{make replay} & Starts the replay producer; the speed is set by \texttt{REPLAY\_SPEED} and chaos by \texttt{CHAOS\_ENABLED} in \texttt{.env} \\
+7 & \texttt{make up-batch} & Adds the Hive Metastore, Trino and Airflow (batch layer) \\
+8 & \texttt{make up-bi} & Adds Grafana, Superset and JupyterLab \\
+9 & \texttt{make medallion DS=YYYY-MM-DD} & Runs Bronze, Silver, table registration, dbt build and reconciliation for one day without Airflow; in normal operation the DAG \texttt{medallion\_daily} does the same every night \\
+10 & \texttt{python scripts/superset\_batch\_dashboard.py} & Creates or re-creates the Superset dashboard through the REST API \\
+\bottomrule
+\end{tabularx}
+\caption{Commands to set up and run the platform, in order.}
+\label{tab:app_commands}
+\end{table}
+
+To build history from the bulk timeline, run
+\texttt{make backfill INPUT=/data/raw/2019-Oct.csv.gz} (or trigger the DAG
+\texttt{bulk\_backfill}), and then run the daily chain for each historical day. The command
+\texttt{make smoke} checks that the services are healthy and that data flows end to end;
+\texttt{make test} and \texttt{make lint} run the unit tests and the linter.
+
+\subsection*{Web interfaces}
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Service} & \textbf{Address} & \textbf{Profile} \\
+\midrule
+Spark master UI & \texttt{http://localhost:8080} & \texttt{stream} \\
+Spark streaming application UI & \texttt{http://localhost:4040} & \texttt{stream} \\
+MinIO console & \texttt{http://localhost:9001} & core \\
+ClickHouse HTTP interface & \texttt{http://localhost:8123} & core \\
+Trino & \texttt{http://localhost:8090} & \texttt{batch} \\
+Airflow & \texttt{http://localhost:8091} & \texttt{batch} \\
+Grafana & \texttt{http://localhost:3000} & \texttt{bi} \\
+Superset & \texttt{http://localhost:8088} & \texttt{bi} \\
+JupyterLab & \texttt{http://localhost:8888} & \texttt{bi} \\
+Kafka UI & \texttt{http://localhost:8085} & \texttt{obs} \\
+Prometheus & \texttt{http://localhost:9090} & \texttt{obs} \\
+\bottomrule
+\end{tabular}
+\caption{Web interfaces of the platform with the default ports of \texttt{.env.example}.}
+\label{tab:app_ports}
+\end{table}
+
+The development credentials of these services are defined in \texttt{.env.example} and must be
+changed before the platform is shared with anyone.
+
+\section{Dashboard Details and Benchmark}
+\label{app:dashboard_detail}

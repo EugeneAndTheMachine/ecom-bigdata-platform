@@ -1,0 +1,608 @@
+\section{Data Processing Architecture}
+\label{sec:04_queries}
+\begingroup
+\setlength{\emergencystretch}{2em}
+
+This chapter describes how the platform stores and processes the REES46 events. For each
+design decision we give the decision itself, the reason for it, the alternatives we considered
+and, where we have it, the evidence that it works. A longer comparison with alternative tools is
+given in Chapter~\ref{sec:07_conclusion}. The full-page diagrams in this chapter come from the
+architecture model of the project (\texttt{report/ecommerce\_architecture.drawio}); the
+components related to machine learning were removed from them because that layer is outside the
+scope of this report.
+
+% ============================================================================
+\subsection{Architecture Design Overview}
+\label{sec:04_overview}
+
+Figure~\ref{fig:04_overview} shows the platform from the source files to the dashboards. Data
+flows from left to right. The upper lane is the speed layer and the lower lane is the batch
+layer of the Lambda architecture introduced in Section~\ref{sec:02_lambda}.
+
+\NaviEdFigure{image/ch4/r1_overview.png}{Overview of the platform. The speed layer (orange) answers
+operational questions within seconds; the batch layer (blue) builds the Delta Lake lakehouse that
+serves as the source of truth. The dashed red link is the daily reconciliation between the two
+layers.}{fig:04_overview}
+
+The platform has six parts:
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Source.} The monthly REES46 CSV files (Chapter~\ref{sec:03_dataset}).
+  \item \textbf{Ingestion.} A replay producer turns the files into a live event stream on Apache
+        Kafka. Kafka Connect copies every topic to the landing zone on MinIO, so the batch layer
+        receives exactly the events that the speed layer saw.
+  \item \textbf{Speed layer.} One Spark Structured Streaming application runs six queries every
+        10 seconds and writes small aggregate tables to ClickHouse and online state to Redis.
+  \item \textbf{Batch layer.} Spark loads the landing files into Bronze and refines them into
+        Silver; dbt on Trino builds the Gold star schema. All three layers are Delta Lake tables
+        on MinIO.
+  \item \textbf{Serving.} ClickHouse serves the real-time tables, and Trino with the Hive
+        Metastore serves the Delta tables.
+  \item \textbf{Consumption.} Grafana shows the real-time dashboard and Apache Superset shows the
+        business dashboard (Chapter~\ref{sec:05_transactions}).
+\end{enumerate}
+
+Some concerns apply to every part: Apache Airflow schedules the batch jobs, Avro schemas and data
+quality checks guard each boundary, Prometheus collects metrics, and Docker Compose starts the
+whole stack on one machine.
+
+The batch layer receives data on two timelines. On the \emph{replay timeline}, events pass
+through Kafka with their timestamps shifted to the present, and the batch layer processes them
+one day later. This is the timeline we use for the reconciliation, because both layers see the
+same events. On the \emph{bulk timeline}, a Spark job loads a whole monthly file directly into
+Bronze with its original 2019 timestamps. This path builds history without replaying months of
+data through Kafka. Every Bronze row carries a \texttt{\_source} column
+(\texttt{kafka\_connect} or \texttt{bulk\_csv}), so the two timelines never mix by accident.
+
+% ============================================================================
+\subsection{Ingestion Layer}
+\label{sec:04_ingestion}
+
+Figure~\ref{fig:04_ingestion} details the path from the CSV files to the landing zone.
+
+\ReportWideFigure{image/ch4/r2_ingestion.png}{Ingestion layer: the replay producer publishes Avro
+events to Kafka, and two Kafka Connect S3 sink connectors write every topic to the landing zone,
+partitioned by arrival hour.}{fig:04_ingestion}
+
+\subsubsection{Replay producer}
+
+REES46 is a static dataset, but the speed layer needs a live stream. The replay producer
+(\texttt{producer/}) reads a monthly file in 32~MB blocks and processes each row in four steps.
+It validates the row and sends invalid rows to the dead-letter topic; it shifts the timestamp to
+the present while keeping the original gaps divided by \texttt{REPLAY\_SPEED} (10 by default);
+it can inject chaos; and it publishes the record in Avro. The validation rules and the
+deterministic \texttt{event\_id} are described in Section~\ref{sec:03_pipeline}. The chaos
+injector is off by default. When it is on, it holds back 2\% of the events for 240 seconds,
+duplicates 1\% of them, and adds bursts of 50 to 200 views in about 10 seconds from synthetic
+users with \texttt{user\_id} $\geq 2\times10^9$. These defects have a known ground truth, so we
+can check whether the platform handles them.
+
+The producer is an idempotent Kafka producer (\texttt{enable.idempotence=true},
+\texttt{acks=all}) with LZ4 compression, so a retried send does not create a second copy of a
+message in the log. It exposes Prometheus metrics on port 8001.
+
+\subsubsection{Kafka topics and message key}
+
+Kafka 3.9.1 runs in KRaft mode, without ZooKeeper. Table~\ref{tab:04_topics} lists the topics
+created by \texttt{infra/kafka/create\_topics.sh}.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.9cm} c c >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Topic} & \textbf{Partitions} & \textbf{Retention} & \textbf{Producer $\rightarrow$ consumers} \\
+\midrule
+\texttt{ecom.clickstream.v1} & 12 & 7 days & Replay producer $\rightarrow$ Spark Structured Streaming, Kafka Connect \\
+\texttt{ecom.clickstream.dlq} & 3 & 14 days & Producer and the Spark \texttt{dlq} query $\rightarrow$ Kafka Connect \\
+\texttt{alerts.cart\_abandon} & 3 & 7 days & \texttt{session\_state} query $\rightarrow$ Kafka Connect (and a CRM system in production) \\
+\texttt{alerts.bot} & 3 & 7 days & \texttt{bot\_detection} query $\rightarrow$ Kafka Connect $\rightarrow$ \texttt{bronze.alerts\_bot} \\
+\texttt{agg.sessions} & 6 & 7 days & \texttt{sessions\_closed} query $\rightarrow$ Kafka Connect \\
+\bottomrule
+\end{tabularx}
+\caption{Kafka topics of the platform. All topics use replication factor 1 because the
+development cluster has a single broker.}
+\label{tab:04_topics}
+\end{table}
+
+The script also creates a topic \texttt{reco.impressions} for the recommendation service planned
+as future work; nothing writes to it in this release.
+
+The message key of the clickstream topic is \texttt{user\_session}. Kafka sends all messages with
+the same key to the same partition and keeps their order, so all events of a session arrive in
+order at one consumer task. This matters for the session state of Q3. The cost is that any
+aggregation per user, such as bot detection, has to shuffle data in Spark, because one user can
+have several sessions on different partitions. We accepted this cost because sessions are the
+main unit of the business questions. Twelve partitions allow up to twelve parallel consumer
+tasks, which is more than the single Spark worker of the development stack uses.
+
+Schema Registry stores the Avro schema of the clickstream with BACKWARD compatibility. A new
+schema version may only add fields with a default value, so a consumer that uses the new schema
+can still read old messages. A breaking change needs a new topic (\texttt{.v2}), which is why the
+topic name carries a version.
+
+\subsubsection{Kafka Connect and the landing zone}
+
+Kafka Connect runs two S3 sink connectors that write to the bucket \texttt{lakehouse} on MinIO:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \texttt{s3-sink-clickstream} reads the Avro clickstream with two tasks and writes Parquet
+        files (Snappy compression), at most 50\,000 records per file.
+  \item \texttt{s3-sink-hotpath-outputs} reads the alert topics, \texttt{agg.sessions} and the
+        dead-letter topic as schemaless JSON and writes JSON lines, at most 5\,000 records per
+        file.
+\end{itemize}
+
+Both connectors add the Kafka partition, offset and timestamp to every record
+(\texttt{\_kafka\_partition}, \texttt{\_kafka\_offset}, \texttt{\_kafka\_ts}) and close a file at
+least every 60 seconds. Files are written under
+\texttt{landing/topics/<topic>/dt=YYYY-MM-dd/hr=HH/}. The \texttt{dt} and \texttt{hr} values come
+from the Kafka record timestamp, which is the arrival time, not from the event time. A late event
+therefore always lands in the partition of the hour in which it arrived. If the partitions were
+based on event time, a late event could be written into an hour that the batch layer had already
+processed, and it would never be read. Partitioning by arrival time means that the daily Bronze
+job only has to read one \texttt{dt} folder and never misses a file.
+
+We chose Kafka Connect over a custom Spark job that writes the landing zone because it needs no
+code of our own, it stores its offsets in Kafka, and it keeps the landing zone independent of
+the speed layer. If the streaming application fails, the landing zone still receives every
+event.
+
+% ============================================================================
+\subsection{Processing and Storage Layer}
+\label{sec:04_storage}
+
+\subsubsection{Storage tiers}
+
+The platform stores data in four kinds of systems, each chosen for a different access pattern.
+Table~\ref{tab:04_storage} summarizes them.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.4cm} >{\raggedright\arraybackslash}p{2.9cm} >{\raggedright\arraybackslash}p{3.6cm} X@{}}
+\toprule
+\textbf{Tier} & \textbf{Technology} & \textbf{Holds} & \textbf{Why it fits} \\
+\midrule
+Object store & MinIO (S3 API) & Landing files, Bronze, Silver and Gold tables, streaming checkpoints & Separates storage from compute; the same S3 API works on a laptop and in a cloud \\
+Table format & Delta Lake 3.3.2 & Bronze, Silver and Gold & ACID commits, \texttt{MERGE}, \texttt{replaceWhere} and time travel on top of plain Parquet files \\
+Catalog and SQL & Hive Metastore 4.0.0, Trino 476 & Table definitions; SQL for dbt and Superset & Spark writes tables by path; Trino reads the same paths through the metastore (ADR-0002) \\
+Real-time OLAP & ClickHouse 25.3 & Aggregates of the speed layer (\texttt{rt\_*} tables) & Sub-second aggregation for dashboards; \texttt{ReplacingMergeTree} absorbs repeated writes \\
+Online state & Redis 7.4 & \texttt{session:\{id\}}, \texttt{trending:\{cat\}}, \texttt{bots:active} & Key lookups in well under a millisecond \\
+\bottomrule
+\end{tabularx}
+\caption{Storage tiers of the platform.}
+\label{tab:04_storage}
+\end{table}
+
+Redis was designed as the online store of a recommendation API. That API is part of the future
+work (Section~\ref{sec:07_conclusion}), so in this release the speed layer writes the Redis keys
+but no component reads them. We keep the writers because they cost little and leave the online
+state ready for the next step of the project.
+
+\paragraph{Tables by path.} Spark reads and writes every Delta table by its path on MinIO, for
+example \texttt{s3a://lakehouse/silver/events}. After each write, the task
+\texttt{register\_tables} calls Trino's \texttt{system.register\_table} procedure, which records
+the path in the Hive Metastore under the schemas \texttt{bronze}, \texttt{silver} and
+\texttt{gold}. Spark therefore does not depend on the metastore, and Trino sees the same files
+without copying them (ADR-0002). Each table has exactly one writer engine: Spark for Bronze and
+Silver, dbt on Trino for Gold.
+
+\subsubsection{Bronze and Silver}
+
+Figure~\ref{fig:04_batch} shows the Spark jobs of Bronze and Silver. Every job takes the logical
+date as \texttt{--ds} argument and can be re-run for the same date without creating duplicates.
+
+\ReportWideFigure{image/ch4/r4_batch_layer.png}{Batch layer with Spark: landing files and the bulk
+backfill feed Bronze; \texttt{silver\_events} applies the data quality gate, flags bots and merges
+the events; sessions and the product SCD2 table are derived from Silver events.}{fig:04_batch}
+
+Table~\ref{tab:04_bronze_silver} lists the tables of the two layers, how they are partitioned and
+how a re-run keeps them correct. The cleaning rules themselves are described in
+Chapter~\ref{sec:03_dataset}.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.6cm} >{\raggedright\arraybackslash}p{2.3cm} >{\raggedright\arraybackslash}p{2.4cm} X@{}}
+\toprule
+\textbf{Table} & \textbf{Grain} & \textbf{Partition} & \textbf{Write and re-run behaviour} \\
+\midrule
+\texttt{bronze.clickstream} & one received event & \texttt{ingest\_date} & \texttt{replaceWhere} on \texttt{\_source} and \texttt{ingest\_date}: a re-run replaces only its own day and source \\
+\texttt{bronze.alerts\_bot}, \texttt{bronze.alerts\_cart\_abandon} & one alert & \texttt{ingest\_date} & Same as the clickstream \\
+\texttt{silver.events} & one event (natural key) & \texttt{event\_date} & Insert-only \texttt{MERGE} on the natural key; only the bot flag of an existing row can change \\
+\texttt{silver.sessions} & one session & \texttt{session\_date} & Upsert \texttt{MERGE} on \texttt{user\_session}, recomputed from events of days D-1 to D+1 \\
+\texttt{silver.products\_scd2} & one product version & none & One atomic SCD2 \texttt{MERGE} per day; days must run in order \\
+\texttt{silver.bot\_users} & one user per day & none & \texttt{MERGE} of the online and offline bot rules \\
+\texttt{silver.dq\_results} & one check per day & none & Overwrite of the day \\
+\bottomrule
+\end{tabularx}
+\caption{Bronze and Silver tables, their partitioning and their re-run behaviour.}
+\label{tab:04_bronze_silver}
+\end{table}
+
+Bronze is partitioned by ingestion date and Silver by event date. The daily job reads only the
+Bronze partition of the day it processes, and a late event found there is merged into the Silver
+partition of the day it happened. Bot events stay in Silver with \texttt{is\_bot = true}, so they
+remain available for audit and for the reconciliation, which compares against a speed layer that
+counts them too. Gold excludes them.
+
+\subsubsection{Gold layer with dbt on Trino}
+
+The Gold layer is a dbt project (\texttt{pipelines/dbt}) executed by Trino through the
+\texttt{dbt-trino} adapter. Figure~\ref{fig:04_dbt} shows its models in three stages:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Staging} (schema \texttt{gold\_staging}, views): \texttt{stg\_events},
+        \texttt{stg\_sessions} and \texttt{stg\_products} select from Silver and remove bot rows.
+  \item \textbf{Core} (schema \texttt{gold}, Delta tables): the dimensions and the fact tables of
+        the star schema.
+  \item \textbf{Marts} (schema \texttt{gold}, Delta tables): pre-aggregated tables read by
+        Superset.
+\end{itemize}
+
+\ReportWideFigure{image/ch4/r5_dbt.png}{dbt models of the Gold layer, from the Silver sources
+through the staging views to the core tables and the marts.}{fig:04_dbt}
+
+\texttt{fact\_events} is the only incremental model. It merges on \texttt{event\_id} and
+re-processes the last three days of each source (\texttt{lookback\_days = 3}), so late events
+merged into Silver after the first run also reach Gold. The other models are small enough to be
+rebuilt as full tables on every run. Trino writes them with \texttt{CREATE OR REPLACE}, which
+keeps the earlier versions in the Delta history. A seed file adds a holiday calendar to
+\texttt{dim\_date}.
+
+dbt runs its tests in the same \texttt{dbt build} command: uniqueness and non-null keys, the
+accepted values of \texttt{event\_type}, a relationship test towards \texttt{dim\_date}, and a
+custom test that checks that the orders contain exactly the purchase events. A failing test stops the build. On the data of
+1 to 3 October 2019, all 54 tests passed.
+
+\subsubsection{Dimensional model}
+
+Figure~\ref{fig:04_gold} shows the Gold model as a Kimball bus matrix: each row is a fact table,
+each column a conformed dimension. Table~\ref{tab:04_facts} gives the grain of each fact table.
+
+\ReportWideFigure{image/ch4/r6_gold_model.png}{Dimensional model of the Gold layer: four fact
+tables share the conformed dimensions \texttt{dim\_date}, \texttt{dim\_user},
+\texttt{dim\_product} and \texttt{dim\_category}; four marts pre-aggregate them for the
+dashboards.}{fig:04_gold}
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.0cm} >{\raggedright\arraybackslash}p{3.6cm} X@{}}
+\toprule
+\textbf{Table} & \textbf{Grain} & \textbf{Notes} \\
+\midrule
+\texttt{fact\_events} & one behaviour event & Joined to the \texttt{dim\_product} version valid at event time (as-of join) \\
+\texttt{fact\_order\_items} & one purchase event & One purchase event is one order line \\
+\texttt{fact\_orders} & one session per calendar day & \texttt{order\_id = user\_session \# event\_date} (ADR-0003) \\
+\texttt{fact\_sessions} & one session & Flags \texttt{converted} and \texttt{cart\_abandoned} \\
+\texttt{dim\_date} & one day & Week, month, quarter, weekend and holiday flags \\
+\texttt{dim\_user} & one non-bot user & Lifetime activity \\
+\texttt{dim\_product} & one product version (SCD2) & \texttt{product\_key} = SHA-256 of \texttt{product\_id} and \texttt{valid\_from} \\
+\texttt{dim\_category} & one category & Category code and its three levels \\
+\midrule
+\texttt{mart\_daily\_sales} & day $\times$ category $\times$ brand & Orders, items, buyers, revenue, AOV (Q5) \\
+\texttt{mart\_funnel\_daily} & day $\times$ category & Views, carts, purchases, session conversion, abandonment (Q1) \\
+\texttt{mart\_category\_trends} & week $\times$ category & Week-over-week growth and rank \\
+\texttt{mart\_price\_changes} & product $\times$ price change & Conversion 7 days before and after a change (Q8) \\
+\bottomrule
+\end{tabularx}
+\caption{Grain of the Gold fact tables, dimensions and marts.}
+\label{tab:04_facts}
+\end{table}
+
+\texttt{dim\_product} is a type 2 slowly changing dimension because REES46 prices change over
+time. Without it, the revenue of an old sale would be computed with today's price, and Q8 could
+not compare conversion before and after a price change. The table
+\texttt{gold.mart\_reconciliation} also lives in the Gold schema, but the Spark reconciliation
+job writes it, not dbt (Section~\ref{sec:04_threads}).
+
+\subsubsection{Table maintenance}
+
+Streaming-sized files and daily merges leave many small Parquet files, and every extra file adds
+a request to MinIO when a table is read. The job \texttt{maintenance.py} runs after the Gold build
+and compacts the partition of the day with \texttt{OPTIMIZE}. In the same step it Z-orders the rows
+by the columns most often used in filters and joins, so that the minimum and maximum statistics
+stored per file let the reader skip more files (Table~\ref{tab:04_maintenance}).
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Table} & \textbf{\texttt{OPTIMIZE} scope} & \textbf{Z-order columns} \\
+\midrule
+\texttt{bronze.clickstream} & partition \texttt{ingest\_date} of the day & \texttt{user\_id} \\
+\texttt{silver.events} & partition \texttt{event\_date} of the day & \texttt{user\_id}, \texttt{product\_id} \\
+\texttt{silver.sessions} & partition \texttt{session\_date} of the day & \texttt{user\_id} \\
+\texttt{silver.products\_scd2} & whole table & \texttt{product\_id} \\
+\bottomrule
+\end{tabular}
+\caption{Compaction and Z-ordering applied by the maintenance job.}
+\label{tab:04_maintenance}
+\end{table}
+
+Once a week, the DAG \texttt{maintenance\_weekly} runs \texttt{VACUUM} with a retention of 168
+hours. Files older than seven days that no current version uses are deleted, so time travel
+covers the last seven days. We have not measured query times before and after compaction, so
+this section only states the design intent.
+
+\subsubsection{Storage choices and alternatives}
+
+We compared each storage choice with its common alternatives before building the platform:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Delta Lake rather than Apache Iceberg or Apache Hudi.} All three add ACID tables to
+        Parquet files. Delta Lake has the most direct integration with Spark 3.5 (\texttt{MERGE},
+        \texttt{replaceWhere}, \texttt{OPTIMIZE ZORDER} in the open-source release), and Trino
+        reads it natively. Iceberg would have needed a REST or Hive catalog for every Spark
+        write, and Hudi is tuned for record-level upserts, which this workload rarely needs.
+  \item \textbf{MinIO rather than HDFS.} MinIO runs as one container, speaks the S3 API, and keeps
+        the code unchanged if the data moves to a cloud object store. HDFS needs a NameNode and
+        DataNodes and ties storage to the compute nodes.
+  \item \textbf{ClickHouse rather than Apache Druid or Apache Pinot.} All three are real-time OLAP
+        engines. ClickHouse runs as a single container with plain SQL and handles idempotent
+        writes with \texttt{ReplacingMergeTree}; Druid and Pinot need several node types.
+\end{itemize}
+
+% ============================================================================
+\subsection{Serving and Consumption Layer}
+\label{sec:04_serving}
+
+Figure~\ref{fig:04_serving} shows how the dashboards read the stores and how the reconciliation
+job compares the two layers.
+
+\ReportWideFigure{image/ch4/r7_serving.png}{Serving layer: Grafana reads ClickHouse and Prometheus
+in real time; Superset reads the Gold tables through Trino and the real-time tables in ClickHouse.
+The reconciliation job compares Silver with ClickHouse hour by hour.}{fig:04_serving}
+
+\paragraph{ClickHouse.} The speed layer writes to six tables in the database \texttt{realtime}
+(Table~\ref{tab:04_clickhouse}). Every table uses the \texttt{ReplacingMergeTree} engine. The
+\texttt{ORDER BY} key is the business key of the row, and a write timestamp serves as version.
+When a micro-batch is written twice, for example after a restart, ClickHouse keeps only the latest
+row for each key, during background merges or immediately when a query uses \texttt{FINAL}. Each
+table is partitioned by day and expires its rows with a TTL.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.0cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{1.3cm} >{\raggedright\arraybackslash}p{2.6cm}@{}}
+\toprule
+\textbf{Table} & \textbf{ORDER BY (deduplication key)} & \textbf{TTL} & \textbf{Written by} \\
+\midrule
+\texttt{rt\_funnel\_1m} & \texttt{(window\_start, category\_l1)} & 30 days & \texttt{funnel\_1m} \\
+\texttt{rt\_trending\_10m} & \texttt{(window\_end, category\_l1, product\_id)} & 7 days & \texttt{trending\_10m} \\
+\texttt{rt\_cart\_abandon} & \texttt{(toDate(last\_event\_time), user\_session)} & 30 days & \texttt{session\_state} \\
+\texttt{rt\_bot\_alerts} & \texttt{(window\_start, user\_id)} & 30 days & \texttt{bot\_detection} \\
+\texttt{rt\_purchases} & \texttt{(toDate(event\_time), event\_id)} & 30 days & \texttt{revenue\_enriched} \\
+\texttt{rt\_sessions} & \texttt{(toDate(session\_start), user\_session)} & 30 days & \texttt{sessions\_closed} \\
+\bottomrule
+\end{tabularx}
+\caption{Real-time tables in ClickHouse.}
+\label{tab:04_clickhouse}
+\end{table}
+
+Three views sit on top of these tables: \texttt{v\_funnel\_last\_5m} answers Q1 directly,
+\texttt{v\_revenue\_1m} gives revenue per minute, and \texttt{v\_consistency\_1m} compares the
+purchases counted by the funnel query with those of the revenue query, which gives the
+dashboard a quick consistency check inside the speed layer.
+
+\paragraph{Redis.} Table~\ref{tab:04_redis} lists the keys written by the speed layer. As
+explained in Section~\ref{sec:04_storage}, nothing reads them in this release.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{5.3cm} >{\raggedright\arraybackslash}p{1.7cm} >{\raggedright\arraybackslash}p{1.3cm} X@{}}
+\toprule
+\textbf{Key} & \textbf{Type} & \textbf{TTL} & \textbf{Content} \\
+\midrule
+\texttt{trending:\{cat\}:w:\{window\_end\}} & sorted set & 20 min & Scores of the top products of one category in one 10-minute window \\
+\texttt{trending:\{cat\}} & sorted set & 20 min & Copy of the latest complete window, swapped atomically with \texttt{COPY \ldots{} REPLACE} \\
+\texttt{trending:categories} & sorted set & none & Categories that have trending data \\
+\texttt{session:\{user\_session\}} & hash & 1 hour & Live session features: counts, cart value, last category \\
+\texttt{bots:active} & set & 1 hour & Users currently flagged as bots \\
+\bottomrule
+\end{tabularx}
+\caption{Redis keys written by the speed layer.}
+\label{tab:04_redis}
+\end{table}
+
+\paragraph{Trino and the dashboards.} Trino reads the Delta tables registered in the Hive
+Metastore. It runs the dbt models and answers the SQL of Superset. Superset has two database
+connections: Trino for the Gold marts and facts, and ClickHouse for the real-time tables. Grafana
+reads ClickHouse and Prometheus, and refreshes every 10 seconds. Chapter~\ref{sec:05_transactions}
+describes the charts.
+
+% ============================================================================
+\subsection{Processing Threads Details}
+\label{sec:04_threads}
+
+\subsubsection{Batch Processing}
+
+Airflow 3.3.0 runs with the \texttt{LocalExecutor}. Spark jobs are submitted with
+\texttt{SparkSubmitOperator} in client mode, and dbt runs in its own virtual environment because
+its dependencies conflict with Airflow's. Each task has two retries and a two-hour timeout by
+default. Figure~\ref{fig:04_orchestration} shows the three DAGs of the batch layer.
+
+\ReportWideFigure{image/ch4/r8_orchestration.png}{Airflow DAGs of the batch layer. Arrows are the
+task dependencies written in the code.}{fig:04_orchestration}
+
+\paragraph{\texttt{medallion\_daily}.} This DAG runs every day at 02:00 UTC and processes the
+previous day (D-1). In Airflow 3, a cron schedule runs at the end of the interval it names, so the
+logical date of the run is D-1. The tasks are:
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item \texttt{bronze\_load} loads the landing files of the day into Bronze, and
+        \texttt{register\_bronze} registers the tables in the metastore;
+  \item the task group \texttt{silver} runs \texttt{silver\_events}, then
+        \texttt{silver\_sessions} and \texttt{silver\_products\_scd2} in parallel;
+        \texttt{silver\_products\_scd2} has \texttt{depends\_on\_past} set, because each SCD2
+        version depends on the previous day;
+  \item \texttt{register\_silver} registers the Silver tables;
+  \item the task group \texttt{gold} runs \texttt{dbt seed} and then \texttt{dbt build} (models
+        and tests);
+  \item \texttt{maintenance} compacts the partitions of the day after Gold is built;
+  \item \texttt{reconciliation} starts as soon as Silver is ready, independently of dbt.
+\end{enumerate}
+
+The DAG allows only one active run (\texttt{max\_active\_runs = 1}). The jobs are idempotent, but
+two concurrent \texttt{MERGE} operations on the same Delta table would conflict. Catch-up is
+disabled, so the scheduler does not replay past years by itself; historical days are processed
+with an explicit backfill.
+
+\paragraph{\texttt{bulk\_backfill}.} A manually triggered DAG without retries. It runs
+\texttt{bulk\_backfill.py}, which loads a monthly CSV file into Bronze with
+\texttt{\_source = 'bulk\_csv'}, and then registers the tables. The daily DAG is then run for each
+historical day.
+
+\paragraph{\texttt{maintenance\_weekly}.} Runs \texttt{VACUUM} every Sunday at 05:00 UTC.
+
+\NaviEdFigure{image/ch4/airflow_medallion_daily.png}{The DAG \texttt{medallion\_daily} in the
+Airflow web interface after a successful run.}{fig:04_airflow_ui}
+
+\paragraph{Execution status.} The daily chain has run end to end on 1 to 3 October 2019: Bronze,
+Silver and Gold were built, the 54 dbt tests passed, and the daily revenue in
+\texttt{fact\_orders} equals the revenue computed directly from the source CSV. For 4 to 7 October,
+5\,266\,439 rows reached Bronze and Silver, but the Gold build failed:
+\texttt{fact\_events} exceeded the memory limit of the single Trino node
+(\texttt{EXCEEDED\_LOCAL\_MEMORY\_LIMIT}, 2.44~GB). Chapter~\ref{sec:07_conclusion} discusses this
+limitation.
+
+\subsubsection{Stream Processing}
+
+Figure~\ref{fig:04_speed} shows the speed layer. In the development stack, all queries share one
+Spark 3.5.5 application (\texttt{pipelines/streaming/run.py}) to save memory. Each query still has
+its own checkpoint under \texttt{s3a://checkpoints/}, so it can be split into a separate
+application in production without losing its progress. The common settings are:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item a processing-time trigger of 10 seconds;
+  \item \texttt{startingOffsets = latest} and at most 200\,000 offsets per trigger, which bounds
+        the size of a micro-batch after a pause;
+  \item the RocksDB state store with changelog checkpointing, which keeps large state on local
+        disk instead of the JVM heap.
+\end{itemize}
+
+\ReportWideFigure{image/ch4/r3_speed_layer.png}{Speed layer: every query starts with the same
+cleaning stage (decode, validate, enrich, watermark, deduplicate) and writes through
+\texttt{foreachBatch} to ClickHouse, Redis or Kafka.}{fig:04_speed}
+
+Every query starts from the same cleaning function, \texttt{clean\_events()}, described in
+Section~\ref{sec:03_pipeline}. It decodes the Avro messages, sends invalid ones to the dead-letter
+query, derives the brand and category levels, sets a 2-minute watermark on \texttt{event\_time}
+and drops repeated \texttt{event\_id} values with \texttt{dropDuplicatesWithinWatermark}.
+Table~\ref{tab:04_streams} lists the queries.
+
+\begingroup
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{2.4cm} >{\raggedright\arraybackslash}p{0.7cm} >{\raggedright\arraybackslash}p{5.0cm} >{\raggedright\arraybackslash}p{1.4cm} >{\raggedright\arraybackslash}p{2.4cm} >{\raggedright\arraybackslash}p{1.8cm}@{}}
+\toprule
+\textbf{Query} & \textbf{Q} & \textbf{Technique} & \textbf{Mode} & \textbf{Sinks} & \textbf{Status} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Query} & \textbf{Q} & \textbf{Technique} & \textbf{Mode} & \textbf{Sinks} & \textbf{Status} \\
+\midrule
+\endhead
+\texttt{funnel\_1m} & Q1 & 1-minute tumbling window per \texttt{category\_l1} & update & ClickHouse & Run \\
+\texttt{trending\_10m} & Q2 & 10-minute window sliding every minute; score = view 1, cart 3, purchase 5 & update & ClickHouse, Redis & Run \\
+\texttt{session\_state} & Q3 & \texttt{applyInPandasWithState}, 30-minute event-time timeout & update & Redis, Kafka, ClickHouse & Run \\
+\texttt{bot\_detection} & Q4 & 10-second window per user; z-score $> 3$ and at least 20 events & append & ClickHouse, Redis, Kafka & Run \\
+\texttt{revenue\_enriched} & Q5 (live) & Stream-static join with the current versions of \texttt{silver.products\_scd2} & append & ClickHouse & Run \\
+\texttt{sessions\_closed} & -- & Session window with a 30-minute gap & append & ClickHouse, Kafka & Not verified \\
+\texttt{dlq} & -- & Records rejected by the validation step & append & Kafka & Run \\
+\bottomrule
+\caption{Streaming queries of the speed layer.}
+\label{tab:04_streams}\\
+\end{longtable}
+\endgroup
+
+\paragraph{Funnel (Q1).} The query counts views, carts and purchases, and sums revenue, per
+1-minute window and top-level category. In update mode, a window that receives a late event within
+the watermark is written again, and the \texttt{ReplacingMergeTree} keeps the newest row. The view
+\texttt{v\_funnel\_last\_5m} sums the last five minutes for Grafana.
+
+\paragraph{Trending products (Q2).} Each product receives a weighted score over a 10-minute window
+that slides every minute: 1 point per view, 3 per cart and 5 per purchase. The full result goes to
+ClickHouse for history. Redis receives only the highest-scoring products of each category and
+window, one sorted set per window. The newest window has just opened and contains only about one
+minute of data, so the sink copies the newest \emph{complete} window into \texttt{trending:\{cat\}}
+with \texttt{COPY \ldots{} REPLACE}. A reader always sees a complete ranking.
+
+\paragraph{Cart abandonment (Q3).} \texttt{applyInPandasWithState} keeps custom state per session:
+event counts, net cart value and the time of the last event. Each micro-batch updates the state
+and writes the live session to Redis. When no event arrives for 30 minutes of event time, the
+timeout fires; if the session has items in its cart and no purchase, the query publishes an alert
+to \texttt{alerts.cart\_abandon} and writes it to \texttt{rt\_cart\_abandon}.
+
+\paragraph{Bot detection (Q4).} The query counts the events of each user in 10-second tumbling
+windows. For each closed window, it computes the mean and standard deviation of the counts over
+all active users and flags a user whose z-score exceeds 3 and who has at least 20 events. The
+minimum count prevents false alarms in quiet windows, where a handful of events can already give
+a high z-score. Append mode emits each window once, after the watermark has passed it, so the
+statistics use the final counts. Flagged users go to \texttt{rt\_bot\_alerts}, \texttt{bots:active}
+and \texttt{alerts.bot}; the last one reaches \texttt{bronze.alerts\_bot} through Kafka Connect and
+feeds the bot flag of Silver.
+
+\paragraph{Revenue enrichment.} Purchase events are joined with the current versions of
+\texttt{silver.products\_scd2}. The static side is read again at every micro-batch, so a new
+product version from the nightly batch is picked up without restarting the stream. The result goes
+to \texttt{rt\_purchases}.
+
+\paragraph{Closed sessions.} \texttt{sessions\_closed} groups events into session windows with a
+30-minute gap and writes each closed session to \texttt{rt\_sessions} and \texttt{agg.sessions}.
+It starts with the other queries, but we have no evidence yet that its output is correct, so we
+do not use it in the analysis.
+
+\paragraph{Delivery guarantees.} Spark keeps the Kafka offsets and the operator state in the
+checkpoint, so processing inside the engine is exactly-once: after a restart, every micro-batch
+is recomputed from the same offsets. Writes to external systems are at-least-once, and the
+platform relies on idempotent sinks to absorb repeated writes:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item ClickHouse: \texttt{ReplacingMergeTree} keeps one row per business key;
+  \item Redis: \texttt{HSET}, \texttt{ZADD}, \texttt{SADD} and \texttt{COPY \ldots{} REPLACE}
+        overwrite the same keys;
+  \item Kafka alert topics: a repeated micro-batch can publish the same alert twice. Downstream,
+        \texttt{silver.bot\_users} is merged per user and day, so a duplicate alert does not change
+        the result.
+\end{itemize}
+
+We therefore describe the speed layer as \emph{effectively-once} for ClickHouse and Redis, and
+at-least-once for the alert topics.
+
+\subsubsection{Two design problems}
+
+\paragraph{Late and duplicate events.} The two layers handle late and duplicate events
+differently. The speed layer drops events that arrive after the 2-minute watermark, because
+waiting longer would delay every result and keep more state. Its deduplication also only covers
+the watermark period. The batch layer keeps every event: Bronze stores it under its arrival date,
+Silver merges it into the day it happened and marks it \texttt{arrived\_late}, and the natural key
+removes duplicates over the whole day. The chaos injector holds 2\% of the events for 240
+seconds, which is longer than the watermark, precisely to exercise this difference.
+
+\paragraph{Measuring the gap between the layers.} Because of these rules, the speed layer is
+expected to count slightly fewer events than the batch layer. The job \texttt{reconciliation.py}
+measures the difference for each hour of the processed day. The batch side is
+\texttt{silver.events} restricted to the replayed rows (\texttt{\_source = 'kafka\_connect'}), bots
+included, because the speed layer counts them too. The stream side is \texttt{rt\_funnel\_1m} and
+\texttt{rt\_purchases} read with \texttt{FINAL}. For views, carts, purchases, revenue and enriched
+purchases, it stores the two values, their difference in percent and the number of late events in
+\texttt{gold.mart\_reconciliation}. Each hour receives a status: \texttt{ok} when the gap is at most
+2\%, \texttt{warn} above that, and \texttt{no\_stream}, \texttt{partial} or \texttt{no\_batch} when
+one side has no data or incomplete data. The Airflow task fails when a gap exceeds 10\%. Because
+both layers share the same definitions (Section~\ref{sec:03_pipeline}), a gap can be traced to
+late or duplicate events instead of to diverging code. Chapter~\ref{sec:07_conclusion} reports the
+measured gaps.
+
+\endgroup

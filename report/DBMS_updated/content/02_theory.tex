@@ -1,0 +1,347 @@
+\begingroup
+\section{Theoretical Background}
+\label{sec:02_theory}
+
+This chapter introduces the concepts the platform is built on. Each concept is explained
+through the part of the project that implements it; the implementation details are given in
+Chapters~\ref{sec:03_dataset} and~\ref{sec:04_queries}.
+
+% ============================================================================
+\subsection{Big Data and Big Data Analytics}
+\label{sec:02_bigdata}
+
+\subsubsection{Big data and the 5V model}
+
+\emph{Big data} refers to data whose volume, arrival rate or diversity exceeds what a single
+traditional database can store and process in acceptable time. Laney described it with three
+dimensions, Volume, Velocity and Variety~\cite{laney2001}; later work added Veracity and Value
+to form the 5V model~\cite{demchenko2013}. Table~\ref{tab:02_5v} shows how each dimension
+appears in this project.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{1.8cm} >{\raggedright\arraybackslash}p{4.2cm} X@{}}
+\toprule
+\textbf{Dimension} & \textbf{Meaning} & \textbf{In this project} \\
+\midrule
+Volume & Amount of data to store and process &
+About 285 million events over seven months; the October 2019 file has about 42 million rows
+(5.3~GB of CSV) and November 2019 about 67 million rows (8.4~GB). This requires distributed
+processing (Apache Spark) and scalable object storage (MinIO). \\
+Velocity & Speed at which data arrives and must be processed &
+The replay producer emits events continuously, keeping the original gaps between events
+divided by a speed factor (\texttt{REPLAY\_SPEED}, 10$\times$ by default). The speed layer
+processes them in micro-batches every 10~seconds. \\
+Variety & Diversity of formats and structures &
+The source is structured CSV, but the data takes several forms along the pipeline: Avro
+messages on Kafka, Parquet files in the landing zone, Delta tables in the lakehouse, JSON alert
+messages, Redis hashes and sorted sets, and ClickHouse columnar tables. \\
+Veracity & Uncertainty and quality problems in the data &
+Missing \texttt{category\_code} (about 30\% of rows) and \texttt{brand} (about 14\%),
+inconsistent letter case, zero prices, duplicate rows, out-of-order and late events, bot
+traffic, and no order identifier. Chapter~\ref{sec:03_dataset} describes how each problem is
+handled. \\
+Value & Business value extracted from the data &
+Answers to the business questions Q1 to Q5 and Q8 (Table~\ref{tab:01_questions}): real-time
+funnel and alerts, revenue reporting and the effect of price changes on conversion. \\
+\bottomrule
+\end{tabularx}
+\caption{The 5V model of big data applied to the REES46 platform.}
+\label{tab:02_5v}
+\end{table}
+
+\subsubsection{Batch processing and stream processing}
+
+\emph{Batch processing} computes over a bounded dataset that is complete when the job starts,
+for example all events of one day. It is simple to reason about, can recompute everything from
+the raw data, and produces exact results, but the answer is only available after the period has
+ended and the job has finished. \emph{Stream processing} computes continuously over an
+unbounded sequence of events and updates its results as new events arrive. It answers within
+seconds, but it must decide when a result is final although late events may still arrive, and
+it must keep state (counters, open windows, sessions) between events.
+Table~\ref{tab:02_batch_stream} compares the two styles as they are used in the project.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.8cm} X X@{}}
+\toprule
+\textbf{Criterion} & \textbf{Batch processing (batch layer)} & \textbf{Stream processing (speed layer)} \\
+\midrule
+Input & One day of events (Airflow processes day D-1 at 02:00 UTC) & Unbounded Kafka topic \\
+Latency & Hours (after the daily run) & Seconds (10-second micro-batches) \\
+Completeness & Complete: late events of the day are included & Events later than the watermark (2 minutes) are dropped \\
+Duplicates & Removed exactly on the natural key over the whole day & Removed on \texttt{event\_id} within the watermark only \\
+Recomputation & Re-run any day from immutable Bronze & Limited to the retention of Kafka (7 days) \\
+Engine in the project & Spark batch jobs and dbt on Trino & Spark Structured Streaming \\
+Questions & Q5, Q8 and the history needed for BI & Q1 to Q4 \\
+\bottomrule
+\end{tabularx}
+\caption{Batch and stream processing as used in the project.}
+\label{tab:02_batch_stream}
+\end{table}
+
+\subsubsection{Core concepts of stream processing}
+
+The speed layer relies on the following concepts, formalized by the Dataflow
+model~\cite{akidau2015} and implemented by Spark Structured Streaming~\cite{armbrust2018}.
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Event time and processing time.} Event time is when the action happened
+        (\texttt{event\_time}); processing time is when the system sees it. All windows in the
+        project use event time, so a delayed message is still counted in the minute in which it
+        happened, as long as it is within the watermark.
+  \item \textbf{Windows.} A \emph{tumbling} window splits time into fixed, non-overlapping
+        intervals: the funnel (Q1) counts events per 1-minute window. A \emph{sliding} window
+        has a fixed length but starts every slide interval, so windows overlap: trending
+        products (Q2) are scored over 10-minute windows that start every minute. A
+        \emph{session} window groups events separated by less than a gap: sessions close after
+        30 minutes of inactivity.
+  \item \textbf{Watermark.} The watermark is the system's estimate of how far event time has
+        progressed, here the maximum event time seen minus 2 minutes. An event older than the
+        watermark is considered too late and is ignored by aggregations; a window is final once
+        the watermark has passed its end, and its state can then be dropped. A larger watermark
+        loses fewer late events but keeps more state and publishes final results later.
+  \item \textbf{Stateful processing.} Some questions need custom state per key. The
+        cart-abandonment detector (Q3) keeps counters per session and fires an event-time
+        timeout when no event has arrived for 30 minutes.
+  \item \textbf{Delivery guarantees.} \emph{At-least-once} delivery may repeat a record after a
+        failure; \emph{exactly-once} delivery processes each record once. Spark stores Kafka
+        offsets and operator state in a checkpoint, which gives exactly-once processing
+        inside the engine. Writing to external systems remains at-least-once, so the project
+        makes every sink idempotent: a repeated micro-batch overwrites its own previous output.
+        This combination is called \emph{effectively-once}.
+\end{itemize}
+
+\subsubsection{Big data analytics}
+
+\emph{Big data analytics} is the process of examining large datasets to find patterns, explain
+them and support decisions. It is commonly divided into four types of increasing
+sophistication~\cite{sharda2018}. Table~\ref{tab:02_analytics} gives an example of each type
+from the project.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.3cm} >{\raggedright\arraybackslash}p{3.6cm} X@{}}
+\toprule
+\textbf{Type} & \textbf{Question answered} & \textbf{Example in the project} \\
+\midrule
+Descriptive & What happened? & Real-time funnel (Q1), trending products (Q2), daily revenue and AOV (Q5) \\
+Diagnostic & Why did it happen? & Effect of price changes on conversion (Q8); reconciliation, which explains a speed/batch gap by late or duplicate events \\
+Predictive & What will happen? & Not implemented in this release. The planned purchase-intent model would estimate the probability that a session with a cart ends in a purchase (future work) \\
+Prescriptive & What should be done? & Not implemented in this release. The planned recommendation service would choose which products to show to each customer (future work) \\
+\bottomrule
+\end{tabularx}
+\caption{The four types of big data analytics in the project. The platform covers the
+descriptive and diagnostic types; the other two depend on the machine learning layer.}
+\label{tab:02_analytics}
+\end{table}
+
+% ============================================================================
+\subsection{Lambda Architecture}
+\label{sec:02_lambda}
+
+\subsubsection{Principle}
+
+The Lambda architecture was proposed by Marz and Warren to obtain both low latency and exact
+results on large datasets~\cite{marz2015}. It has three layers:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item The \textbf{batch layer} keeps the master dataset as an immutable, append-only log of raw
+        facts and periodically recomputes \emph{batch views} from it. Because the raw data is
+        never modified, any error in the processing logic can be corrected by recomputing.
+  \item The \textbf{speed layer} processes only the recent data that the last batch run has not
+        covered yet, incrementally and with low latency. Its results are approximate and are
+        replaced when the batch layer catches up.
+  \item The \textbf{serving layer} indexes the views so that queries can read them with low
+        latency.
+\end{itemize}
+
+Figure~\ref{fig:02_lambda} shows how the project implements the three layers.
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    box/.style={draw, rounded corners=3pt, align=center, minimum width=2.9cm,
+                minimum height=1.15cm, font=\small, fill=white},
+    speed/.style={box, fill=orange!12, draw=orange!70!black},
+    batch/.style={box, fill=blue!8, draw=blue!60!black},
+    flow/.style={->, >=stealth, thick},
+    note/.style={font=\scriptsize, fill=white, inner sep=1pt}
+]
+  \node[box]   (csv)   at (0, 0)     {REES46\\CSV files};
+  \node[box]   (prod)  at (3.6, 1.6) {Replay producer\\(Avro, chaos)};
+  \node[box]   (bulk)  at (3.6,-1.6) {Bulk backfill\\(Spark)};
+  \node[box]   (kafka) at (7.2, 1.6) {Apache Kafka\\\texttt{ecom.clickstream.v1}};
+  \node[box]   (land)  at (7.2,-1.6) {Landing zone\\(MinIO, Parquet)};
+  \node[speed] (spd)   at (11.0, 1.6) {\textbf{Speed layer}\\Spark Structured\\Streaming};
+  \node[batch] (bat)   at (11.0,-1.6) {\textbf{Batch layer}\\Delta Lake\\Bronze/Silver/Gold};
+  \node[speed] (srv1)  at (14.8, 1.6) {\textbf{Serving (real time)}\\ClickHouse};
+  \node[batch] (srv2)  at (14.8,-1.6) {\textbf{Serving (batch)}\\Trino,\\Gold marts};
+  \node[box]   (cons)  at (18.4, 0)   {Grafana\\Superset};
+
+  \draw[flow] (csv) |- (prod);
+  \draw[flow] (csv) |- (bulk);
+  \draw[flow] (prod) -- (kafka);
+  \draw[flow] (kafka) -- (spd);
+  \draw[flow] (kafka) -- node[note] {Kafka Connect} (land);
+  \draw[flow] (land) -- (bat);
+  \draw[flow] (bulk.south) -- ++(0,-0.9) -| node[note, pos=0.25] {direct load (history)} (bat.south);
+  \draw[flow] (spd) -- (srv1);
+  \draw[flow] (bat) -- (srv2);
+  \draw[flow] (srv1) -| (cons);
+  \draw[flow] (srv2) -| (cons);
+  \draw[<->, >=stealth, thick, dashed, red!70!black] (bat.north) -- node[note, right] {reconciliation} (spd.south);
+\end{tikzpicture}}
+\caption{Lambda architecture of the platform. The speed path (orange) answers in seconds; the
+batch path (blue) is the source of truth and is compared with the speed path every day.}
+\label{fig:02_lambda}
+\end{figure}
+
+\subsubsection{Lambda versus Kappa}
+
+Kreps criticized the Lambda architecture because the same logic has to be written and
+maintained twice, once for the batch engine and once for the stream engine, and proposed the
+\emph{Kappa} architecture: a single stream pipeline, where reprocessing means replaying the log
+from the beginning with a new version of the job~\cite{kreps2014}.
+Table~\ref{tab:02_lambda_kappa} compares the two options for this project.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm} X X@{}}
+\toprule
+\textbf{Criterion} & \textbf{Lambda (chosen)} & \textbf{Kappa} \\
+\midrule
+Code paths & Two (streaming and batch); the project limits the duplication with a shared library & One \\
+Reprocessing of history & Re-run batch jobs on immutable Bronze & Replay the whole log through the stream job \\
+Long history for BI & Bulk-load seven months directly into Bronze & Requires keeping or re-ingesting seven months in Kafka \\
+Accuracy & Batch layer is exact; speed layer is approximate and measured against it & Depends on watermarks and on the retention of the log \\
+Operational cost & More components (lakehouse, orchestrator) & Fewer components \\
+\bottomrule
+\end{tabularx}
+\caption{Comparison of the Lambda and Kappa architectures for the project.}
+\label{tab:02_lambda_kappa}
+\end{table}
+
+The project keeps the Lambda architecture for three reasons. First, the BI questions need
+months of history: daily revenue, category trends and the effect of price changes are only
+meaningful over long periods. Replaying seven months through Kafka at 10$\times$ speed would take
+weeks, while the bulk job loads a month directly into Bronze. Second, the batch layer gives an
+exact reference with data quality gates, which a speed layer that drops late events cannot be.
+Third, comparing the two layers turns the latency/accuracy trade-off into a measured number
+(the reconciliation job), which is one of the objectives of the project. The main drawback of
+Lambda is that the logic exists in two code bases. The project reduces it by placing every shared
+definition in one library (\texttt{libs/ecom\_common}): category parsing, brand normalization,
+event weights, funnel aggregates and the natural key used for deduplication.
+
+% ============================================================================
+\subsection{Medallion Architecture and Lakehouse}
+\label{sec:02_medallion}
+
+\subsubsection{From data warehouse and data lake to lakehouse}
+
+A \emph{data warehouse} stores cleaned, structured data in a schema designed for analysis and
+offers SQL, transactions and fast queries, but it is costly for large raw data and poorly suited
+to machine learning on files. A \emph{data lake} stores raw files of any format cheaply on
+distributed or object storage, but offers no transactions, no schema enforcement and no reliable
+updates, so it easily degrades into a ``data swamp''. A \emph{lakehouse} adds a transactional
+table format on top of the files of a data lake, so that the same storage supports both BI and
+machine learning~\cite{armbrust2021lakehouse}.
+
+The project uses \textbf{Delta Lake}~\cite{armbrust2020delta} as table format on \textbf{MinIO},
+an S3-compatible object store. Delta Lake records every change of a table in a transaction log
+(\texttt{\_delta\_log}) next to the Parquet data files, which provides:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{ACID transactions}: a job either commits all its files or none, so readers never
+        see a half-written day;
+  \item \textbf{MERGE and conditional overwrite} (\texttt{replaceWhere}): re-running a day
+        replaces exactly that day, which makes every batch job idempotent;
+  \item \textbf{time travel}: earlier versions of a table remain readable (kept for 7 days by
+        the weekly \texttt{VACUUM}), which helps to investigate a bad run;
+  \item \textbf{schema enforcement} and file-level statistics used for data skipping, improved
+        by \texttt{OPTIMIZE} and Z-ordering.
+\end{itemize}
+
+\subsubsection{Medallion architecture}
+
+The \emph{medallion} architecture organizes a lakehouse into layers of increasing
+quality~\cite{databricks_medallion}. Table~\ref{tab:02_medallion} shows the layers of the
+project.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{1.6cm} X >{\raggedright\arraybackslash}p{4.3cm} >{\raggedright\arraybackslash}p{2.3cm}@{}}
+\toprule
+\textbf{Layer} & \textbf{Content} & \textbf{Main tables} & \textbf{Writer} \\
+\midrule
+Landing & Files written by Kafka Connect exactly as received (Parquet, JSON), partitioned by arrival hour & \texttt{landing/topics/<topic>/dt=/hr=} & Kafka Connect \\
+Bronze & Raw events plus lineage columns (source, Kafka offset, landing file, ingestion time); never modified, partitioned by ingestion date & \texttt{bronze.clickstream}, \texttt{bronze.alerts\_bot}, \texttt{bronze.alerts\_cart\_abandon} & Spark \\
+Silver & Validated, typed, deduplicated and conformed data; bots flagged; partitioned by event date & \texttt{silver.events}, \texttt{silver.sessions}, \texttt{silver.products\_scd2}, \texttt{silver.bot\_users}, \texttt{silver.dq\_results} & Spark \\
+Gold & Business-level star schema and analytical marts & \texttt{fact\_*}, \texttt{dim\_*}, \texttt{mart\_*} & dbt on Trino \\
+\bottomrule
+\end{tabularx}
+\caption{Medallion layers of the lakehouse.}
+\label{tab:02_medallion}
+\end{table}
+
+Three rules follow from the medallion principle in the project. Bronze is immutable, so every
+logic error is fixed in Silver or Gold and the affected days are recomputed. Bronze is
+partitioned by \emph{ingestion} date and Silver by \emph{event} date, so a late event is always
+picked up by the run of the day it arrived and is then merged into the partition of the day it
+happened. Each table has exactly one writer (Spark for Bronze and Silver, dbt for Gold), so two
+engines never write the same table.
+
+% ============================================================================
+\subsection{Business Intelligence System}
+\label{sec:02_bi}
+
+\emph{Business intelligence} (BI) is the set of methods, processes and tools that turn data into
+information used for business decisions~\cite{sharda2018}. A BI system typically consists of a
+data warehouse that integrates the data, an analytical model that makes it easy to query,
+indicators that measure performance, and dashboards that present them.
+
+\paragraph{Dimensional modelling.} Kimball's dimensional model organizes a warehouse into
+\emph{fact} tables, which record measurable business events at a declared \emph{grain}, and
+\emph{dimension} tables, which describe the context of those events (who, what,
+when)~\cite{kimball2013}. A fact table surrounded by its dimensions forms a \emph{star schema}.
+When a dimension attribute changes over time, a \emph{slowly changing dimension of type 2}
+(SCD2) keeps one row per version with a validity interval, so a fact can be joined with the
+attributes that were valid when it happened. In the project, the Gold layer is a star schema:
+\texttt{fact\_events} (one event), \texttt{fact\_sessions} (one session),
+\texttt{fact\_order\_items} (one purchased item) and \texttt{fact\_orders} (one order) share the
+dimensions \texttt{dim\_date}, \texttt{dim\_user}, \texttt{dim\_category} and
+\texttt{dim\_product}. \texttt{dim\_product} is an SCD2 dimension, because REES46 prices change
+over time and the price of a sale must be the price on the day of the sale.
+
+\paragraph{OLAP and marts.} Online analytical processing (OLAP) answers aggregate queries over
+large fact tables interactively, by slicing and rolling up along the dimensions. The project uses
+two OLAP engines: ClickHouse, a columnar database, for the small real-time tables of the speed
+layer, and Trino, a distributed SQL engine, for the Delta tables of the Gold layer. Frequently used
+aggregates are precomputed as \emph{marts}, for example \texttt{mart\_daily\_sales}
+(revenue per day, category and brand) and \texttt{mart\_funnel\_daily}.
+
+\paragraph{Key performance indicators.} The dashboards report the following indicators:
+view-to-cart, cart-to-purchase and view-to-purchase conversion rates; revenue, number of orders
+and AOV; session conversion and cart-abandonment rates; the number of users flagged as bots;
+conversion before and after a price change; and data-quality indicators (invalid-row ratio,
+speed/batch difference).
+
+\paragraph{Dashboards.} An \emph{operational} dashboard monitors current activity and must
+refresh within seconds; an \emph{analytical} dashboard explores history with filters and drill
+down. The project provides one of each: Grafana on ClickHouse for the speed layer (10-second
+refresh) and Apache Superset on Trino for the Gold layer. Together they form the interface
+component of the decision support system described in Section~\ref{sec:01_dss}.
+
+\clearpage
+\endgroup

@@ -1,0 +1,59 @@
+\documentclass[a4paper,12pt]{article}
+\input{style/include.tex}
+
+\begin{document}
+\selectlanguage{english}
+\input{style/header_footer.tex}
+
+% --- Cover (single spacing, no page number)
+\hypersetup{pageanchor=false}
+\pagenumbering{gobble}
+\input{style/cover.tex}
+\hypersetup{pageanchor=true}
+
+% --- Body line spacing, as in rp-test
+\setstretch{1.4}
+\renewcommand{\arraystretch}{1.2}
+
+% --- Front matter
+\pagenumbering{roman}
+
+% --- Member contributions: after the cover
+\section*{Team Member Contributions}
+\input{style/member.tex}
+\clearpage
+
+% --- Abstract
+\input{content/00_abstract.tex}
+\clearpage
+
+% --- Table of contents, lists of figures and tables, abbreviations
+\tableofcontents
+\clearpage
+\phantomsection
+\addcontentsline{toc}{section}{List of Figures}
+\listoffigures
+\clearpage
+\phantomsection
+\addcontentsline{toc}{section}{List of Tables}
+\listoftables
+\clearpage
+\input{content/00_abbreviations.tex}
+\clearpage
+
+% --- Main report
+\pagenumbering{arabic}
+\input{content/content.tex}
+
+% --- References
+\phantomsection
+\addcontentsline{toc}{section}{References}
+\bibliographystyle{unsrt}
+\bibliography{style/ref}
+\clearpage
+
+% --- Appendices
+\appendix
+\input{content/appendices.tex}
+
+\end{document}

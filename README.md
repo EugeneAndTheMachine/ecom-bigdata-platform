@@ -67,9 +67,17 @@ scripts/  tests/  notebooks/  docs/
 
 ## Phát triển
 
+Môi trường local quản lý bằng [uv](https://docs.astral.sh/uv/) (`pyproject.toml` + `uv.lock`, Python 3.11 pin trong `.python-version`):
+
 ```bash
-python3.11 -m venv .venv && . .venv/bin/activate
-pip install -r requirements-dev.txt     # cần Java 17 cho test PySpark
-make lint test
-pre-commit install
+uv sync                      # tạo .venv: nhóm dev + runtime + dbt (thêm --group load cho locust)
+uv run ruff check .
+uv run pytest
+cd pipelines/dbt && uv run dbt parse --profiles-dir .
+uv run pre-commit install
 ```
+
+- Test PySpark cần **Java 17** (`JAVA_HOME`); Java 21 lỗi Arrow `DirectByteBuffer`. Fixture `spark` (local + Delta) ở `tests/conftest.py`.
+- **Windows**: thêm `HADOOP_HOME` trỏ tới thư mục có `bin/winutils.exe` + `hadoop.dll` (Hadoop 3.3.x) và đưa `%HADOOP_HOME%\bin` vào `PATH`, nếu không Spark không ghi được file local.
+- Airflow không cài trong venv này (không chạy native trên Windows) — test DAG chạy trong container/CI (job `airflow-dags`).
+- Thêm/đổi dependency dev: sửa `pyproject.toml` rồi `uv lock`; giữ `requirements-dev.txt` khớp vì CI vẫn cài từ file đó.

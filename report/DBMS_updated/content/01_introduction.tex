@@ -1,0 +1,201 @@
+\begingroup
+\section{Introduction}
+\label{sec:01_introduction}
+
+\subsection{Background and Motivation}
+\label{sec:01_background}
+
+A multi-category e-commerce platform records every interaction of its visitors as a
+\emph{behavioural event}: a product is viewed, added to the cart, removed from the cart or
+purchased. The REES46 dataset used in this project~\cite{rees46_kaggle} is such a log, published by
+a large multi-category online store. It contains about 285 million events over seven months
+(October 2019 to April 2020), and the October 2019 file alone holds about 42 million rows
+(5.3~GB of uncompressed CSV).
+
+The business uses these events for two kinds of decisions that differ mainly in how fast the
+answer is needed:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{In-session decisions} need an answer within seconds or minutes, while the
+        customer is still on the site: which products are trending right now, which carts are
+        being abandoned, and whether a burst of traffic comes from a bot.
+  \item \textbf{Long-term decisions} need months of history: daily revenue and average order
+        value (AOV), how categories grow or decline, and whether price changes move conversion.
+\end{itemize}
+
+Neither processing style is enough on its own. A nightly report is accurate and complete but
+arrives too late to save an abandoned cart. A stream processor answers in seconds but sees only
+a short window of data, must commit to results before late and duplicate events have arrived,
+and cannot easily recompute months of history when a definition changes. The project therefore
+combines the two styles on the same data in a \emph{Lambda architecture}~\cite{marz2015}:
+a speed layer for low-latency answers and a batch layer that acts as the source of truth. A
+reconciliation job measures how far the speed layer drifts from the batch layer.
+
+\subsection{Objectives and Scope}
+\label{sec:01_objectives}
+
+\paragraph{Objectives.} The project builds a decision support platform on the REES46 clickstream
+with the following objectives:
+
+\begin{enumerate}[label=\textbf{O\arabic*}, leftmargin=2.5em]
+  \item \textbf{Streaming ingestion.} Turn the static CSV files into a realistic live event
+        stream on Apache Kafka, governed by an explicit schema contract (Avro and Schema
+        Registry), with invalid records routed to a dead-letter queue.
+  \item \textbf{Speed layer.} Answer operational questions (funnel, trending products, cart
+        abandonment, bot traffic) within seconds, and stay correct when events arrive late or
+        twice.
+  \item \textbf{Lakehouse batch layer.} Store the raw data immutably and refine it through a
+        Bronze, Silver and Gold medallion architecture on Delta Lake, with data quality gates,
+        idempotent re-runs and time travel.
+  \item \textbf{Business intelligence.} Model the Gold layer as a star schema with analytical
+        marts, and expose it on a real-time dashboard (Grafana) and an analytical dashboard
+        (Apache Superset).
+  \item \textbf{Measured accuracy.} Quantify the gap between the speed layer and the batch
+        layer with an automated reconciliation job.
+  \item \textbf{Reproducibility.} Bring the whole platform up with Docker Compose on a single
+        machine, with every version pinned.
+\end{enumerate}
+
+\paragraph{Scope.} The original design of the project combined six sources: the REES46
+clickstream, change data capture (CDC) from a PostgreSQL order database seeded with the Olist
+dataset, external APIs (Open-Meteo weather, Frankfurter exchange rates, Google Trends) and
+Amazon reviews for sentiment analysis. During implementation the team reduced the scope to
+\textbf{REES46 only} (architecture decision record ADR-0001). The other sources did not share
+keys with REES46, so they could only be joined through synthetic mappings, and they would have
+added about five services. Dropping them let the team spend its effort on the quality of the
+streaming and batch paths over one large source. The reduction has the following
+consequences:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item Revenue is computed from the \texttt{purchase} events of the clickstream. Because
+        REES46 has no order identifier, an \emph{order} is defined as all purchase events of one
+        session on one calendar day (ADR-0003); AOV is therefore an approximation.
+  \item The revenue question (Q5) covers day, category and brand, but no longer region, weather
+        or exchange rate.
+  \item The review/delivery question (Q8) is replaced by the effect of \emph{price changes} on
+        conversion, using the fact that REES46 prices change over time.
+  \item Reconciliation compares two systems only: Silver (batch) and ClickHouse (speed).
+\end{itemize}
+
+The design also included a machine learning layer (customer segmentation, a purchase-intent
+model and product recommendations) served through an HTTP API. Its code exists in the
+repository, but the team could not deploy and evaluate it in time. This report therefore covers
+the data platform and its business intelligence, and treats the machine learning layer and the
+two questions that depend on it (Q6 and Q7) as future work (Section~\ref{sec:07_conclusion}).
+
+The data enters the platform in two ways. For the real-time demonstration, a replay producer
+re-emits a monthly file into Kafka and shifts the timestamps to the present (the
+\emph{replay timeline}). For the long history that BI needs, a bulk job loads monthly files
+straight into Bronze with their original 2019 and 2020 timestamps (the \emph{bulk timeline}).
+The platform runs on one machine in Docker Compose. High availability (multi-broker Kafka,
+Kubernetes) and production security are outside the scope of this project.
+
+\paragraph{Data actually processed.} The figure of 285 million events is the size of the whole
+dataset. The results in this report come from a smaller part of it: the batch layer has
+processed the first days of October 2019, and the speed layer has processed the events of a
+replay run on 30 November 2026.
+
+\subsection{Business Questions}
+\label{sec:01_questions}
+
+The original design defined the eight analytical questions of Table~\ref{tab:01_questions}. Each
+question is assigned to the layer whose latency matches it. This report answers Q1 to Q5 and Q8;
+Q6 and Q7 keep their numbers but are future work. The questions are used as reference points
+throughout the report.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}l X l l X@{}}
+\toprule
+\textbf{\#} & \textbf{Question} & \textbf{Latency} & \textbf{Layer} & \textbf{Where it is answered} \\
+\midrule
+Q1 & What is the view $\rightarrow$ cart $\rightarrow$ purchase conversion over the last 5 minutes? & seconds & Speed & ClickHouse view \texttt{v\_funnel\_last\_5m} $\rightarrow$ Grafana \\
+Q2 & Which top-10 products are trending in each category? & seconds & Speed & ClickHouse \texttt{rt\_trending\_10m} $\rightarrow$ Grafana \\
+Q3 & Which sessions are abandoning their cart (cart $>$ 0, no purchase after 30 minutes)? & minutes & Speed & Kafka \texttt{alerts.cart\_abandon}, ClickHouse \texttt{rt\_cart\_abandon} \\
+Q4 & Which users behave like bots (abnormal event frequency)? & seconds & Speed + batch rule & Kafka \texttt{alerts.bot}, ClickHouse \texttt{rt\_bot\_alerts}, \texttt{silver.bot\_users} \\
+Q5 & What are revenue and AOV per day, category and brand? & hours/day & Batch & \texttt{gold.mart\_daily\_sales} $\rightarrow$ Superset \\
+Q6 & Which RFM segment does each customer belong to, and who is at risk of churning? & day & Batch + ML & Future work \\
+Q7 & Which products should be recommended to this customer right now? & $<$ 100 ms & Serving & Future work \\
+Q8 & How do price changes affect conversion? & day & Batch (SCD2) & \texttt{gold.mart\_price\_changes} $\rightarrow$ Superset \\
+\bottomrule
+\end{tabularx}
+\caption{Business questions, required latency and the component that answers each one. Q6 and
+Q7 depend on the machine learning layer and are not answered in this report.}
+\label{tab:01_questions}
+\end{table}
+
+\subsection{Stakeholders and Decision Support System}
+\label{sec:01_dss}
+
+A decision support system (DSS) combines data, models and a user interface to help people
+make better decisions~\cite{power2002,sharda2018}. Table~\ref{tab:01_stakeholders} links each
+stakeholder of the platform to the questions it asks and to the decision the platform supports.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm} l X >{\raggedright\arraybackslash}p{2.7cm}@{}}
+\toprule
+\textbf{Stakeholder} & \textbf{Questions} & \textbf{Decision supported} & \textbf{Channel} \\
+\midrule
+Operations, product team & Q1 & Detect a sudden drop of conversion in a category and react (check a broken page, a stock-out) & Grafana (real time) \\
+Merchandising & Q2 & Promote trending products on the home page or in campaigns & Grafana \\
+Marketing, CRM & Q3 & Send a reminder to a session that is abandoning its cart & Kafka alert topic, Grafana, Superset \\
+Trust \& safety & Q4 & Block or throttle automated traffic; keep bots out of analytics & Grafana, Superset \\
+Management, finance & Q5 & Follow revenue, orders and AOV by day, category and brand & Superset \\
+Pricing team & Q8 & Evaluate whether discounts raise conversion & Superset \\
+Data team & -- & Trust the numbers: data quality gate and speed/batch reconciliation & Superset, Airflow \\
+\bottomrule
+\end{tabularx}
+\caption{Stakeholders, their questions and the decisions supported by the platform.}
+\label{tab:01_stakeholders}
+\end{table}
+
+The platform supports decisions at two levels:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Human decisions.} Dashboards present indicators and trends; a person interprets
+        them and acts. Grafana serves operational monitoring with a 10-second refresh, and
+        Superset serves analytical reporting on the Gold layer.
+  \item \textbf{Automated decisions.} Some rules run inside the platform without a person in the
+        loop. The speed layer publishes cart-abandonment and bot alerts on Kafka topics that a
+        CRM or fraud system can consume, and the batch layer flags bot users so that their events
+        are excluded from the Gold layer and from every business indicator.
+\end{itemize}
+
+In DSS terms, the lakehouse and the real-time store ClickHouse are the \emph{data} component; the
+windowed aggregations, the bot rules (online z-score and offline frequency rule) and the
+cart-abandonment timeout are the \emph{model} component; Grafana and Superset are the
+\emph{interface} component.
+
+\subsection{Contributions and Report Organization}
+\label{sec:01_organization}
+
+The main contributions of the project are:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item An end-to-end Lambda platform on the REES46 clickstream: replay producer, Kafka, six
+        Spark Structured Streaming queries, a Delta Lake medallion lakehouse, dbt models on
+        Trino, Airflow orchestration, and two dashboards, all started from one Docker Compose
+        file.
+  \item A design in which the speed and batch layers compute the \emph{same} definitions: a
+        shared Python library holds the category parsing, event weights, funnel aggregates
+        and the deduplication key, and every event carries a deterministic identifier. The
+        reconciliation job can therefore attribute a remaining gap to late or duplicate data
+        rather than to diverging code.
+  \item A batch layer that fails loudly at every boundary: a data quality gate between Bronze
+        and Silver, dbt tests on the Gold star schema, and a reconciliation threshold.
+\end{itemize}
+
+The rest of the report is organized as follows. Chapter~\ref{sec:02_theory} presents the
+concepts of big data, big data analytics and business intelligence through the context of the
+project. Chapter~\ref{sec:03_dataset} describes the dataset and its preprocessing.
+Chapter~\ref{sec:04_queries} details the storage and processing architecture.
+Chapter~\ref{sec:05_transactions} presents the data analysis and the dashboards.
+Chapter~\ref{sec:06_tech} lists the technologies used. Chapter~\ref{sec:07_conclusion}
+evaluates the project and concludes.
+
+\endgroup

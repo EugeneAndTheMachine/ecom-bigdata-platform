@@ -1,0 +1,222 @@
+% --- Packages: core and language (pdfLaTeX)
+\usepackage[utf8]{inputenc}
+\usepackage[T5]{fontenc}
+\usepackage{lmodern}
+\usepackage[english,vietnamese]{babel}
+
+% --- Packages: math and symbols
+\usepackage{amsmath}
+\usepackage{amsthm}
+\usepackage{amssymb}
+\usepackage[makeroom]{cancel}
+
+% --- Packages: layout and spacing
+% Page format taken from rp-test (hcmut-report.cls + its main.tex):
+% 12pt (set in \documentclass), text block 2.5/2.5 cm top/bottom, 3.5 cm left,
+% 2.0 cm right, header in the top margin (includeheadfoot=false).
+\usepackage[
+    a4paper,
+    top=2.5cm,
+    bottom=2.5cm,
+    left=3.5cm,
+    right=2.0cm,
+    includeheadfoot=false,
+    headheight=35pt,
+    headsep=10pt
+]{geometry}
+
+\usepackage{setspace}
+\usepackage{indentfirst}
+% Single spacing on the cover; the body switches to 1.4 in main.tex after the cover.
+\setstretch{1}
+\raggedbottom
+\usepackage{changepage}
+\usepackage[protrusion=false, nopatch=footnote]{microtype}
+
+% --- Packages: graphics and color
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{colortbl}
+\usepackage{tikz}
+\usetikzlibrary{arrows,backgrounds,decorations.pathmorphing}
+\usepackage{eso-pic}
+
+% --- Packages: floats, captions, and subfigures
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{placeins}
+
+% --- Packages: tables and columns
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{multicol}
+\usepackage{makecell}
+\usepackage{rotating}
+\usepackage{booktabs}
+\usepackage{hhline}
+\usepackage{longtable}
+
+% --- Packages: text and lists
+\usepackage{enumitem}
+\setlist[description]{leftmargin=0pt, itemindent=0pt, labelsep=0.5em}
+\usepackage{soul}
+\usepackage{verbatim}
+\usepackage[normalem]{ulem}
+
+% --- Packages: code and algorithms
+\usepackage{listings}
+\usepackage{matlab-prettifier}
+\usepackage[lined,boxed,commentsnumbered]{algorithm2e}
+\usepackage[many]{tcolorbox}
+
+% --- Packages: headers, references, and utilities
+\usepackage{fancyhdr}
+\usepackage{lastpage}
+\usepackage[first=0,last=9]{lcg}
+\usepackage{latexsym}
+
+% --- Hyperref (keep near the end)
+\usepackage{hyperref}
+\hypersetup{
+    urlcolor=blue,
+    linkcolor=black,
+    citecolor=black,
+    colorlinks=true
+}
+
+% --- Background image helper
+\newcommand\BackgroundPic{
+    \put(0,0){
+        \parbox[b][\paperheight]{\paperwidth}{
+            \vfill
+            \centering
+            \includegraphics[
+                width=\paperwidth,
+                height=\paperheight,
+                keepaspectratio
+            ]{image/assets/background.png}
+            \vfill
+        }
+    }
+}
+
+% --- Global numbering and spacing
+\numberwithin{equation}{section}
+\numberwithin{figure}{section}
+
+% --- Listings: styles
+\lstdefinestyle{defaultCode}{
+    language=C,
+    basicstyle=\ttfamily\small,
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    stepnumber=1,
+    numbersep=8pt,
+    keywordstyle=\color{blue}\bfseries,
+    stringstyle=\color{red},
+    showstringspaces=false,
+    commentstyle=\color{teal},
+    breaklines=true,
+    frame=single,
+    tabsize=4,
+    captionpos=b
+}
+
+\definecolor{projectbg}{RGB}{245,248,255}
+\lstdefinestyle{projecttree}{
+    basicstyle=\ttfamily\small,
+    columns=fullflexible,
+    showstringspaces=false,
+    keepspaces=true,
+    frame=single,
+    backgroundcolor=\color{projectbg},
+    morecomment=[l]{\#},
+    commentstyle=\color{gray}
+}
+
+\colorlet{codebg}{yellow!5!white}
+\definecolor{codeframe}{RGB}{0,0,0}
+\definecolor{codekw}{RGB}{38,92,190}
+\definecolor{codestring}{RGB}{196,74,116}
+\definecolor{codecomment}{RGB}{106,153,85}
+\definecolor{codenumber}{RGB}{150,150,150}
+
+\usepackage{minted}
+\usepackage{tcolorbox}
+\tcbuselibrary{minted, skins}
+
+% Cấu hình một môi trường riêng cho JSON
+\newtcblisting{jsoncode}[1][]{%
+  listing engine=minted,
+  minted language=json,
+  minted style=tango, % Theme này phân biệt màu Key và Value rất rõ
+  minted options={
+    fontsize=\small,
+    breaklines=true,
+    linenos=false % Đổi thành true nếu em muốn hiện số dòng
+  },
+  colback=gray!5,       % Màu nền xám nhạt
+  colframe=gray!40,     % Màu viền khung
+  boxrule=0.5pt,        % Độ dày viền
+  arc=3pt,              % Độ bo góc
+  left=2mm, right=2mm, top=2mm, bottom=2mm,
+  listing only,
+  title=#1,             % Caption cho block code
+  fonttitle=\bfseries\small,
+  coltitle=black,
+  attach boxed title to top center={yshift=-1mm},
+  boxed title style={colback=gray!20, colframe=gray!40, size=small}
+}
+
+
+\lstdefinelanguage{json}{
+    basicstyle=\ttfamily\small,
+    showstringspaces=false,
+    breaklines=true,
+    keepspaces=true,
+}
+
+\lstdefinestyle{espCode}{
+    language=C,
+    basicstyle=\ttfamily\small,
+    numbers=left,
+    numberstyle=\tiny\color{codenumber},
+    stepnumber=1,
+    numbersep=8pt,
+    keywordstyle=\color{codekw}\bfseries,
+    stringstyle=\color{codestring},
+    commentstyle=\color{codecomment}\itshape,
+    backgroundcolor=\color{codebg},
+    frame=single,
+    rulecolor=\color{codeframe},
+    breaklines=true,
+    tabsize=4,
+    captionpos=b,
+    keepspaces=true,
+    showstringspaces=false
+}
+
+% --- Listings: active style
+\lstset{style=espCode}
+
+
+\usepackage{booktabs}
+\usepackage{pgfplots}
+\usepackage{siunitx}
+\usepackage{float}
+\pgfplotsset{compat=1.18}
+
+% Paragraphs as in rp-test: first-line indent 1.25 cm, no space between paragraphs.
+\setlength{\parindent}{1.25cm}
+\setlength{\parskip}{0pt}
+\renewcommand{\arraystretch}{1.2}
+\captionsetup{justification=centering}
+\captionsetup[figure]{labelfont=bf}
+\setcounter{secnumdepth}{3}
+\setcounter{tocdepth}{3}
+\addto\captionsenglish{\renewcommand{\contentsname}{Table of Contents}}
+
+% Report conversion helpers (no font, size, margin or cover changes).
+\input{style/report_helpers.tex}

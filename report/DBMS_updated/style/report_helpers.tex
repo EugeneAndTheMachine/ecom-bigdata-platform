@@ -1,0 +1,51 @@
+% Support source characters and breakable reference URLs in pdfLaTeX.
+\usepackage{xurl}
+\DeclareUnicodeCharacter{2192}{\ensuremath{\rightarrow}}
+\DeclareUnicodeCharacter{2260}{\ensuremath{\neq}}
+\DeclareUnicodeCharacter{2264}{\ensuremath{\leq}}
+\DeclareUnicodeCharacter{2265}{\ensuremath{\geq}}
+\numberwithin{table}{section}
+\captionsetup[table]{position=bottom,labelfont=bf}
+\setlength{\LTleft}{\fill}
+\setlength{\LTright}{\fill}
+% Display chapter labels without changing existing heading fonts or sizes.
+\makeatletter
+\renewcommand{\@seccntformat}[1]{%
+  \ifstrequal{#1}{section}{Chapter \thesection.\quad}{\csname the#1\endcsname\quad}}
+\makeatother
+% Missing images are safe: replace each frame by adding its mapped JPG file.
+\newcommand{\NaviEdFigure}[3]{%
+  \begin{figure}[H]
+    \centering
+    \IfFileExists{#1}{%
+      \includegraphics[width=0.98\linewidth,height=0.70\textheight,keepaspectratio]{#1}%
+    }{%
+      \fbox{\parbox[c][0.20\textheight][c]{0.92\linewidth}{%
+        \centering\texttt{\detokenize{#1}}}}%
+    }
+    \caption{#2}\label{#3}
+  \end{figure}%
+}
+% Landscape full-page figure for the wide draw.io tabs (rotating package).
+% A missing file shows a framed placeholder with the expected path.
+\newcommand{\ReportWideFigure}[3]{%
+  \begin{sidewaysfigure}
+    \centering
+    \IfFileExists{#1}{%
+      \includegraphics[width=\linewidth,height=0.88\textwidth,keepaspectratio]{#1}%
+    }{%
+      \fbox{\parbox[c][0.45\textwidth][c]{0.92\linewidth}{%
+        \centering\texttt{\detokenize{#1}}}}%
+    }
+    \caption{#2}\label{#3}
+  \end{sidewaysfigure}%
+}
+% Navigation labels follow the Vietnamese Final Report template.
+\addto\captionsvietnamese{%
+  \renewcommand{\contentsname}{Mục lục}%
+  \renewcommand{\listfigurename}{Danh mục hình}%
+  \renewcommand{\listtablename}{Danh mục bảng}%
+}
+
+% Final table rule cannot split the last data row from its caption.
+\newcommand{\NaviEdFinalRule}{\noalign{\nobreak\hrule height\arrayrulewidth\nobreak}}

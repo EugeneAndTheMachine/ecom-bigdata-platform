@@ -36,3 +36,5 @@ pipelines/dbt/.user.yml
 spark-warehouse/
 metastore_db/
 derby.log
+
+commit.txt

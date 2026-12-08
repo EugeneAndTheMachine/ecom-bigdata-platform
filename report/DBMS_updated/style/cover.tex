@@ -1,0 +1,56 @@
+% Cover page in the layout of rp-test (\coverpage of hcmut-report.cls).
+% Edit the values below; the layout itself should not need changes.
+\newcommand{\CoverUpperUniName}{Vietnam National University Ho Chi Minh City}
+\newcommand{\CoverUniName}{Ho Chi Minh City University of Technology}
+\newcommand{\CoverDeptName}{Faculty of Computer Science and Engineering}
+\newcommand{\CoverCourseName}{Big Data Analytics and Business Intelligence (CO4033)}
+\newcommand{\CoverReportType}{Team Assignment Report - Group 1 - Class CC01}
+\newcommand{\CoverTitle}{A Decision Support System for E-Commerce Platforms Based on Customer Behavior Analytics}
+\newcommand{\CoverPlace}{Ho Chi Minh City}
+% Month and year of compilation, as in rp-test; replace by fixed text if needed.
+\newcommand{\CoverTime}{\ifcase\month\or January\or February\or March\or April\or May\or June\or July\or August\or September\or October\or November\or December\fi\ \the\year}
+
+\begin{titlepage}
+\thispagestyle{empty}
+\fontencoding{T5}\selectfont
+\setlength{\parskip}{0pt}
+\setlength{\parindent}{0pt}
+\vspace*{-3\baselineskip}
+% Centre the cover on the paper, not on the 3.5/2.0 cm text block
+% (moves 0.75 cm of the left margin to the right, for this page only).
+\begin{adjustwidth}{-0.75cm}{0.75cm}
+\begin{center}
+    \MakeUppercase{\CoverUpperUniName}
+
+    \MakeUppercase{\CoverUniName}
+
+    \MakeUppercase{\CoverDeptName}
+    \vfill
+    \includegraphics[width=4.1cm]{image/assets/hcmut.png}
+    \vfill
+    \bfseries
+    \begin{tabular}{c}
+      \Large\CoverCourseName                                   \\
+      {}                                                       \\
+      \midrule                                                 \\
+      {}                                                       \\
+      \Large\CoverReportType                                   \\
+      {}                                                       \\
+      \Huge\parbox[c]{0.8\linewidth}{\centering \CoverTitle}   \\
+      {}                                                       \\
+      \bottomrule
+    \end{tabular}
+    \vfill
+    \mdseries
+    \begin{tabular}{rll}
+      Lecturer(s): & Assoc. Prof. Võ Thị Ngọc Châu & \\
+      Student(s): 1 & Nguyễn Trường An    & 2352012 \\
+                  2 & Phan Trần Đình Khôi & 2352621 \\
+                  3 & Nguyễn Gia Hoàng    & 2352479 \\
+                  4 & Hoàng Gia Bảo       & 2353187 \\
+    \end{tabular}
+    \vfill
+    \MakeUppercase{\CoverPlace, \CoverTime}
+\end{center}
+\end{adjustwidth}
+\end{titlepage}

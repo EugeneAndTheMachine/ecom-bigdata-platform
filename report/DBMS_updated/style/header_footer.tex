@@ -1,0 +1,31 @@
+% --- Page style (same as rp-test / hcmut-report.cls, one-sided)
+\makeatletter
+\newcommand{\ReportUniName}{Ho Chi Minh City University of Technology}
+\newcommand{\ReportDeptName}{Faculty of Computer Science and Engineering}
+\makeatother
+
+\pagestyle{fancy}
+\fancyhf{}
+
+% --- Header: university and faculty on the right, logo at the far right
+\fancyhead[R]{
+    \bfseries
+    \begin{tabular}{rl}
+        \begin{tabular}{r}
+            \ttfamily\ReportUniName \\
+            \ttfamily\ReportDeptName \\
+        \end{tabular}
+        \begin{picture}(25pt,15pt)
+            \put(0,-8pt){\includegraphics[width=20pt]{image/assets/hcmut.png}}
+        \end{picture}
+    \end{tabular}
+}
+
+% --- Footer: page number in the centre
+\fancyfoot[C]{\thepage}
+
+\renewcommand{\headrulewidth}{0.3pt}
+\renewcommand{\footrulewidth}{0pt}
+
+% Header rule and logo must end at the right margin of the text block.
+\setlength{\headwidth}{\textwidth}

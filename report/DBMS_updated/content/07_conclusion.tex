@@ -1,10 +1,337 @@
 \section{Conclusion and Evaluation}
 \label{sec:07_conclusion}
+\begingroup
+\setlength{\emergencystretch}{2em}
 
+This chapter evaluates the project. We check it against the requirements of the assignment and our
+own objectives, report what we measured, and state honestly what does not work yet.
+
+% ============================================================================
 \subsection{Fulfillment of Assignment Requirements}
+\label{sec:07_requirements}
 
+Table~\ref{tab:07_requirements} shows where each requirement is covered and what evidence
+supports it.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.2cm} >{\raggedright\arraybackslash}p{2.1cm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Requirement} & \textbf{Chapter} & \textbf{Evidence} \\
+\midrule
+Concepts of big data, analytics and BI in the context of the project & \ref{sec:02_theory} & Each concept is illustrated with the REES46 platform \\
+Data preprocessing & \ref{sec:03_dataset} & Validation, deduplication, bot flagging and a quality gate with 8 checks \\
+Storage architecture & \ref{sec:04_queries} & Delta Lake lakehouse on MinIO (Bronze, Silver, Gold) and ClickHouse for real-time data \\
+Data processing & \ref{sec:04_queries} & Spark streaming queries and a daily batch pipeline run by Airflow \\
+Data analysis & \ref{sec:05_transactions} & Business questions Q1 to Q5 and Q8 answered with numbers \\
+Business intelligence & \ref{sec:05_transactions} & One Grafana dashboard and four Superset pages with 12 features \\
+Technologies used & \ref{sec:06_tech} & Role and version of each tool \\
+Evaluation & \ref{sec:07_conclusion} & Correctness, accuracy and latency measurements \\
+Comparison with alternatives & \ref{sec:04_queries}, \ref{sec:07_conclusion} & Table~\ref{tab:07_alternatives} \\
+\bottomrule
+\end{tabularx}
+\caption{Assignment requirements and where they are covered.}
+\label{tab:07_requirements}
+\end{table}
+
+Table~\ref{tab:07_objectives} compares the result with the objectives of
+Section~\ref{sec:01_objectives}.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.0cm} >{\raggedright\arraybackslash}p{2.1cm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Objective} & \textbf{Status} & \textbf{Comment} \\
+\midrule
+O1. Streaming ingestion & Met & The replay producer publishes Avro events to Kafka and sends invalid rows to a dead-letter topic \\
+O2. Speed layer & Partly met & All four questions are answered and late or duplicate events are handled, but results take a few minutes instead of seconds on our machine \\
+O3. Lakehouse batch layer & Mostly met & Works end to end for 1 to 3 October 2019; the Gold build of 4 to 7 October ran out of memory \\
+O4. Business intelligence & Met & Star schema, marts and dashboards in Grafana and Superset \\
+O5. Measured accuracy & Met & Gap between the two layers measured at 0.3\% to 1.7\% \\
+O6. Reproducibility & Met & The platform starts with Docker Compose on one machine \\
+\bottomrule
+\end{tabularx}
+\caption{Status of the project objectives.}
+\label{tab:07_objectives}
+\end{table}
+
+% ============================================================================
 \subsection{Summary of Experimental Findings}
+\label{sec:07_findings}
 
+\subsubsection{Experimental setup}
+
+All experiments ran on a single laptop (Table~\ref{tab:07_setup}).
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.0cm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Item} & \textbf{Value} \\
+\midrule
+Processor and memory & AMD Ryzen AI 7 445 (6 cores, 12 threads), 32 GB RAM \\
+Resources given to Docker & 12 CPUs, about 15 GB of memory, Windows 11 host \\
+Spark & Worker with 10 cores and 6 GB; the streaming application uses at most 6 cores \\
+Streaming settings & Trigger every 10 seconds, watermark of 2 minutes \\
+Batch data & REES46 events of 1 to 7 October 2019, loaded directly into Bronze \\
+Replay data & Events replayed on 30 November and 11 December 2026 at 10 times the original speed \\
+Injected faults & 2\% late events (held for 240 seconds), 1\% duplicates and random bot bursts \\
+\bottomrule
+\end{tabularx}
+\caption{Experimental setup.}
+\label{tab:07_setup}
+\end{table}
+
+\subsubsection{Correctness of the batch layer}
+
+The most important test is whether the pipeline keeps the right data. We checked it in three ways.
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Revenue matches the source.} For 1 to 3 October, the daily revenue in the Gold
+        layer is exactly the sum computed directly from the CSV files
+        (Table~\ref{tab:03_revenue}).
+  \item \textbf{The model tests pass.} All 54 dbt tests passed on these days.
+  \item \textbf{The data is clean.} The quality gate ran 64 checks (8 checks on 8 days). Out of
+        75.6 million row checks, only one row failed: an event of 6 October without a session
+        identifier.
+\end{itemize}
+
+Table~\ref{tab:07_rows} shows how many rows the cleaning step removes. In the replay, 6,110 of
+620,704 rows disappear, which is 0.98\% and very close to the 1\% of duplicates that we injected.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Data} & \textbf{Bronze rows} & \textbf{Silver rows} & \textbf{Removed} \\
+\midrule
+1 to 3 October 2019 & 3,562,876 & 3,561,192 & 1,684 \\
+4 to 7 October 2019 & 5,266,439 & 5,262,410 & 4,029 \\
+Replay of 30 November 2026 & 620,704 & 614,594 & 6,110 \\
+\bottomrule
+\end{tabular}
+\caption{Rows before and after cleaning (duplicates and invalid rows are removed).}
+\label{tab:07_rows}
+\end{table}
+
+\subsubsection{Speed layer against batch layer}
+
+The reconciliation job compares the two layers on the same replayed events. The batch result is
+taken as the truth because it processes every event. Table~\ref{tab:07_reconciliation} gives the
+result for 30 November.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Metric} & \textbf{Batch} & \textbf{Speed} & \textbf{Gap} \\
+\midrule
+Views & 593,909 & 583,926 & 1.68\% \\
+Cart events & 9,389 & 9,244 & 1.54\% \\
+Purchases & 11,296 & 11,112 & 1.63\% \\
+Revenue (USD) & 3,624,558 & 3,564,504 & 1.66\% \\
+Purchases (enriched query) & 11,296 & 11,260 & 0.32\% \\
+\bottomrule
+\end{tabular}
+\caption{Reconciliation between the batch layer and the speed layer, 30 November 2026.}
+\label{tab:07_reconciliation}
+\end{table}
+
+The speed layer is always slightly lower, by less than 2\% over the day. Only one hour went above
+the 2\% warning limit (views, 2.22\%), and it was an hour with very little data. The main reason is
+late events: the batch layer found 11,152 events that arrived more than 2 minutes late, which the
+speed layer is designed to ignore. This is close to the 10,312 events missing from views, carts
+and purchases together. The two numbers are not identical because the late flag of the batch layer
+is not computed in exactly the same way as the watermark of the stream.
+
+\subsubsection{Accuracy of bot detection}
+
+We know which users are fake bots, so we can measure both \emph{precision} (how many flagged users
+are really bots) and \emph{recall} (how many bots were found). Table~\ref{tab:07_bots} shows the
+result of the replay of 30 November.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lr@{}}
+\toprule
+\textbf{Indicator} & \textbf{Value} \\
+\midrule
+Fake bot users in the data & 275 \\
+Users flagged by the speed layer & 277 \\
+Fake bots found & 275 \\
+Real users flagged by mistake & 2 \\
+Precision & 99.3\% \\
+Recall & 100\% \\
+\bottomrule
+\end{tabular}
+\caption{Accuracy of bot detection on the replay of 30 November 2026.}
+\label{tab:07_bots}
+\end{table}
+
+These numbers are very good, but the test is easy: our fake bots send 50 to 200 views in about 10
+seconds, far more than a person. Real bots that behave more slowly would probably be harder to
+catch. (The dashboard of Figure~\ref{fig:05_bots_a} shows 281 flagged users because it counts both
+replays.)
+
+\subsubsection{Latency of the speed layer}
+
+We measured the time between an event and the moment its result is written
+(Table~\ref{tab:07_latency}). The median is the typical case, and the 95th percentile means that
+95\% of the results are faster than this value.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+\textbf{Measured path} & \textbf{Replay} & \textbf{Samples} & \textbf{Median} & \textbf{95th pct.} \\
+\midrule
+Purchase $\rightarrow$ ClickHouse & 30 November & 11,260 & 176 s & 279 s \\
+Purchase $\rightarrow$ ClickHouse & 11 December, 30 min & 6,081 & 211 s & 292 s \\
+Bot activity $\rightarrow$ alert & 30 November & 457 & 244 s & 364 s \\
+\bottomrule
+\end{tabular}
+\caption{End-to-end latency of the speed layer.}
+\label{tab:07_latency}
+\end{table}
+
+A result takes about three to four minutes, which is slower than we planned. Part of it is by
+design: a bot alert is only sent after the 2-minute watermark has passed. The other part comes
+from the hardware. Spark should finish a micro-batch every 10 seconds, but in a 20-minute sample
+of its log, 102 micro-batches took longer, with a median of 51 seconds. All streaming queries
+share 6 cores with Kafka, ClickHouse and the other services on the same laptop. On a cluster with
+more cores we expect a much lower latency, but we have not tested this.
+
+The two layers therefore make the usual trade-off of the Lambda architecture: the speed layer
+answers within minutes with an error below 2\%, while the batch layer gives complete results only
+on the next day.
+
+\subsubsection{Comparison with alternative solutions}
+
+Table~\ref{tab:07_alternatives} compares our main choices with common alternatives. This
+comparison is based on the features of the tools and on our experience with ours; we did not
+benchmark the alternatives.
+
+\begingroup
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{3.2cm} >{\raggedright\arraybackslash}p{2.6cm} >{\raggedright\arraybackslash}p{4.4cm} >{\raggedright\arraybackslash}p{3.6cm}@{}}
+\toprule
+\textbf{Our choice} & \textbf{Alternative} & \textbf{Why we chose it} & \textbf{What we give up} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Our choice} & \textbf{Alternative} & \textbf{Why we chose it} & \textbf{What we give up} \\
+\midrule
+\endhead
+Lambda architecture & Kappa (stream only) & Accurate history and easy loading of old files; the two layers can check each other & Two pipelines to maintain \\
+Spark Structured Streaming & Apache Flink & Same engine and code library as the batch layer & Flink usually has lower latency \\
+Delta Lake & Apache Iceberg, Hudi & \texttt{MERGE} and compaction work directly in Spark, and Trino can read it & Iceberg is supported by more engines \\
+ClickHouse & Apache Druid, Pinot & One container and ordinary SQL & Less built-in support for reading streams \\
+MinIO & HDFS & Light to run and compatible with Amazon S3 & No data locality for Spark \\
+dbt on Trino & Spark SQL scripts & Tests and dependencies between models come for free & One more tool; large models hit the Trino memory limit \\
+Apache Airflow & Cron jobs & Retries, task dependencies and a web interface & Uses more memory \\
+Grafana and Superset & A single BI tool such as Power BI & Free, self-hosted, and each one is good at its job & Two tools to learn and maintain \\
+\bottomrule
+\caption{Main technical choices compared with alternatives.}
+\label{tab:07_alternatives}\\
+\end{longtable}
+\endgroup
+
+% ============================================================================
 \subsection{Limitations}
+\label{sec:07_limitations}
 
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Small part of the dataset.} The results come from a few days of October 2019, not
+        from the 285 million events of the whole dataset.
+  \item \textbf{Memory limit in the Gold layer.} For 4 to 7 October, the data reached Silver, but
+        building \texttt{fact\_events} exceeded the 2.44~GB memory limit of our single Trino node.
+        The business pages of the dashboard therefore only show 1 to 3 October.
+  \item \textbf{Latency of minutes.} On one laptop the speed layer needs three to four minutes,
+        not seconds.
+  \item \textbf{Single machine.} Kafka has one broker and no service has a replica, so a failure
+        stops the platform. Security settings are only suitable for development.
+  \item \textbf{Limits of the dataset.} There is no order identifier, cost price or product name.
+        Orders and AOV are approximations, and many purchases have no cart event.
+  \item \textbf{Weak evidence for price effects.} The analysis of Q8 uses only one or two days on
+        each side of a price change and shows a correlation, not a cause.
+  \item \textbf{Artificial test data.} Bot detection and late-event handling were only tested with
+        faults that we injected ourselves.
+  \item \textbf{Dashboards.} We did not set up filters for date, category or brand. The total
+        number of sessions on the abandonment page depends on the closed-session query, whose
+        output we have not verified.
+  \item \textbf{Missing tests.} We did not run a load test, and we did not systematically test a
+        restart of the streaming application or a second run of the same batch day.
+  \item \textbf{No machine learning.} Customer segmentation and recommendation were not deployed,
+        and nothing reads the data that the speed layer writes to Redis.
+\end{itemize}
+
+% ============================================================================
 \subsection{Future Work}
+\label{sec:07_future}
+
+In order of priority, we would continue as follows:
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Fix the Gold memory problem}, by building \texttt{fact\_events} in smaller pieces or
+        giving Trino more memory, and then process the whole month of October.
+  \item \textbf{Reduce the latency}, by giving Spark more cores and running the heavy queries as
+        separate applications, and measure the effect with a load test.
+  \item \textbf{Improve the dashboards} with filters for date, category and brand, and automatic
+        notifications when an indicator is abnormal.
+  \item \textbf{Add the machine learning layer}: customer segmentation with RFM and K-means (Q6),
+        then product recommendation (Q7) served by an API that reads Redis. A first version of this
+        code already exists in the repository.
+  \item \textbf{Move to a cluster}, with several Kafka brokers and deployment on Kubernetes or a
+        cloud service.
+\end{enumerate}
+
+% ============================================================================
+\subsection{Conclusion}
+\label{sec:07_summary}
+
+We built a data platform that takes e-commerce events from a raw CSV file to dashboards, with a
+speed layer for quick answers and a batch layer for accurate ones.
+Table~\ref{tab:07_answers} summarizes what it tells us about each business question.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.4cm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Question} & \textbf{Answer} \\
+\midrule
+Q1. Conversion funnel & 4.2\% of sessions add to the cart and 6.2\% buy; the same funnel is available for the last 5 minutes \\
+Q2. Trending products & The top 10 of each category is updated continuously from a weighted score \\
+Q3. Cart abandonment & 45.1\% of the sessions that use a cart do not buy; the speed layer raises an alert after 30 minutes without activity \\
+Q4. Bots & Detected with 99.3\% precision on injected bot traffic \\
+Q5. Revenue & 18.7 million USD in three days, AOV 383 USD, 78\% from electronics \\
+Q8. Price changes & Cuts of 10\% or more were followed by about 56\% higher conversion (a correlation on little data) \\
+Q6, Q7 & Not answered; they need the machine learning layer \\
+\bottomrule
+\end{tabularx}
+\caption{Answers to the business questions.}
+\label{tab:07_answers}
+\end{table}
+
+The project taught us that running a big data system is not only about connecting tools. Most of
+our effort went into keeping the two layers consistent, handling late and duplicate events, and
+fitting everything into the memory of one machine. The reconciliation job turned out to be very
+useful, because it tells us with a number how much we can trust the real-time dashboard.
+
+\endgroup

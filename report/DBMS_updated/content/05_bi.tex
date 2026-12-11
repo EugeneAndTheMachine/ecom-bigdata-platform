@@ -1,7 +1,410 @@
 \section{Data Analysis and Business Intelligence}
 \label{sec:05_transactions}
+\begingroup
+\setlength{\emergencystretch}{2em}
 
+The previous chapters explained how the events are collected, cleaned and stored. This chapter
+shows what we can learn from them. Section~\ref{sec:05_analysis} presents the analyses that
+answer our business questions (Table~\ref{tab:01_questions}), and
+Section~\ref{sec:05_dashboards} presents the dashboards that bring these answers to the users.
+
+Most of our work is \emph{descriptive} analytics, which tells what happened, for example how much
+revenue was made or how many carts were abandoned. A smaller part is \emph{diagnostic}
+analytics, which looks for a reason, for example whether a price cut changed the conversion rate.
+Predictive analytics belongs to the future work.
+
+% ============================================================================
 \subsection{Data Analytical Report}
+\label{sec:05_analysis}
 
+\subsubsection{Data and methods}
+
+Because the platform has two layers, the analyses use two sets of data:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Historical data (batch layer).} The REES46 events from 1 to 3 October 2019,
+        3,561,192 events after cleaning. They are stored in the Gold tables and queried with Trino.
+  \item \textbf{Replayed data (speed layer).} Events sent through Kafka as a live stream on
+        30 November and 11 December 2026, with late events, duplicates and fake bot users added on
+        purpose. The results are stored in ClickHouse.
+\end{itemize}
+
+The two sets should not be added together, because the replayed events are historical events with
+new timestamps. Table~\ref{tab:05_methods} summarizes how each question is analyzed.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.3cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{3.9cm}@{}}
+\toprule
+\textbf{Analysis} & \textbf{Method} & \textbf{Result table} \\
+\midrule
+Revenue and AOV (Q5) & Sum the price of purchase events by day, category and brand & \texttt{mart\_daily\_sales}, \texttt{fact\_orders} \\
+Conversion funnel (Q1) & Count views, carts and purchases per time window and per session & \texttt{rt\_funnel\_1m}, \texttt{mart\_funnel\_daily} \\
+Trending products (Q2) & Weighted score over a 10-minute sliding window & \texttt{rt\_trending\_10m} \\
+Cart abandonment (Q3) & Keep the state of each session and raise an alert after 30 minutes of silence & \texttt{rt\_cart\_abandon} \\
+Bot detection (Q4) & Compare the event count of each user with the other users (z-score) & \texttt{rt\_bot\_alerts} \\
+Price changes (Q8) & Compare the conversion rate before and after each price change & \texttt{mart\_price\_changes} \\
+\bottomrule
+\end{tabularx}
+\caption{Analyses of the project and the method used for each one.}
+\label{tab:05_methods}
+\end{table}
+
+\subsubsection{Revenue and average order value (Q5)}
+
+REES46 has no order identifier, so we count all purchases of one session on one day as one order.
+The average order value (AOV) is the revenue divided by the number of orders.
+Table~\ref{tab:05_revenue} shows the result for the three days.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Day} & \textbf{Orders} & \textbf{Revenue (USD)} & \textbf{AOV (USD)} \\
+\midrule
+2019-10-01 & 16,249 & 6,275,579.06 & 386.21 \\
+2019-10-02 & 16,418 & 6,213,628.53 & 378.46 \\
+2019-10-03 & 16,159 & 6,233,782.98 & 385.78 \\
+\midrule
+Total & 48,826 & 18,722,990.57 & 383.46 \\
+\bottomrule
+\end{tabular}
+\caption{Daily orders, revenue and average order value.}
+\label{tab:05_revenue}
+\end{table}
+
+We can draw three observations:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Revenue is stable.} The three days differ by only about 1\%, and the AOV stays
+        close to 383~USD.
+  \item \textbf{One category dominates.} Electronics brings 78.3\% of the revenue. The next
+        groups are products without a category (9.4\%), computers (5.2\%) and appliances (5.0\%).
+  \item \textbf{Two brands dominate.} Apple earns 49.9\% of the revenue and Samsung 19.9\%. Their
+        profiles are different: Samsung has more orders (about 11,800 against 10,300), but an
+        Apple order is worth almost three times as much (905 against 316~USD).
+\end{itemize}
+
+For the business, this means that a problem with smartphones, such as a stock shortage, would hit
+most of the revenue at once. It also shows that fixing the missing category codes is worth the
+effort, because almost one tenth of the revenue cannot be assigned to a category.
+
+\subsubsection{Conversion funnel (Q1)}
+
+A funnel shows how many visitors reach each step before buying. We build it per session from the
+historical data (Table~\ref{tab:05_funnel}).
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Step} & \textbf{Sessions} & \textbf{Share of all sessions} \\
+\midrule
+All sessions & 632,752 & 100.0\% \\
+Added a product to the cart & 26,353 & 4.2\% \\
+Added to the cart and bought & 14,459 & 2.3\% \\
+\midrule
+Sessions with a purchase (with or without a cart) & 39,151 & 6.2\% \\
+\bottomrule
+\end{tabular}
+\caption{Session funnel from 1 to 3 October 2019.}
+\label{tab:05_funnel}
+\end{table}
+
+Only 4.2\% of the sessions add something to the cart, and 45.1\% of those (11,894 sessions)
+leave without buying. The table also shows something unexpected: 39,151 sessions bought
+something, but only 14,459 of them used the cart. So 63\% of the buying sessions have no
+\texttt{cart} event at all. A ``buy now'' button or a gap in the tracking could explain this, but
+the dataset does not tell us which. As a consequence, there are more purchase events (58,029)
+than cart events (51,766), and the ratio \emph{purchases / carts} can be higher than 100\%.
+
+The categories also behave differently (Table~\ref{tab:05_category}). Electronics has the most
+traffic and also the best conversion, while apparel visitors rarely buy.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Category} & \textbf{Sessions} & \textbf{With a purchase} & \textbf{Cart abandoned} \\
+\midrule
+Electronics & 283,693 & 8.2\% & 42.4\% \\
+Uncategorized & 194,678 & 4.3\% & 60.2\% \\
+Appliances & 59,284 & 6.4\% & 53.6\% \\
+Computers & 31,564 & 4.8\% & 57.8\% \\
+Apparel & 15,358 & 2.2\% & 52.0\% \\
+\bottomrule
+\end{tabular}
+\caption{Conversion and cart abandonment of the five largest categories.}
+\label{tab:05_category}
+\end{table}
+
+The speed layer computes the same funnel for the last five minutes. In one snapshot of the
+replay, electronics had 13,482 views, 486 cart events and 362 purchases. An operator who sees
+the purchases of a category suddenly drop can check for a broken page or an out-of-stock product
+without waiting for the report of the next day.
+
+\subsubsection{Trending products (Q2)}
+
+To find what is popular \emph{right now}, each product receives a score over the last 10 minutes,
+updated every minute:
+\[
+\text{score} = 1 \times \text{views} + 3 \times \text{carts} + 5 \times \text{purchases}
+\]
+A purchase weighs more than a view because it is a much stronger sign of interest. For example,
+in one snapshot a product with 7 views and 1 purchase scored 12, ahead of a product with 11 views
+and no purchase. The dashboard keeps the ten best products of each category, which the
+merchandising team can promote on the home page. In small categories the scores are very low (the
+leader of \emph{accessories} had 17 points), so a ranking there is not very reliable.
+
+\subsubsection{Cart abandonment (Q3)}
+
+A session is \emph{abandoning} its cart when it has at least one item in the cart, has not bought
+anything and has been inactive for 30 minutes. Table~\ref{tab:05_abandon} summarizes all alerts
+stored in ClickHouse when the screenshots were taken.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lr@{}}
+\toprule
+\textbf{Indicator} & \textbf{Value} \\
+\midrule
+Abandoned sessions & 3,751 \\
+Total value of the abandoned carts & 3,101,954 USD \\
+Average value of one abandoned cart & about 827 USD \\
+Users who abandoned a cart & 3,543 of 110,223 (3.2\%) \\
+Abandoned carts with only one item & 82.4\% \\
+Abandoned carts worth 300 USD or more & about 55\% \\
+\bottomrule
+\end{tabular}
+\caption{Cart abandonment measured by the speed layer.}
+\label{tab:05_abandon}
+\end{table}
+
+Most abandoned carts contain a single expensive item. This suggests that a reminder or a small
+voucher should target the high-value carts first. The total value is not lost revenue, because
+some of these customers may come back later.
+
+The 3.2\% here and the 45.1\% of the previous section do not contradict each other: the first is a
+share of \emph{all users}, the second a share of the \emph{sessions that used a cart}.
+
+\subsubsection{Bot detection (Q4)}
+
+Bots generate many more events than people. For every 10-second window, the speed layer counts
+the events of each user and computes a \emph{z-score}, which says how far this count is from the
+average, measured in standard deviations. A user is flagged when the z-score is above 3 and the
+count is at least 20.
+
+Because the fake bots added during the replay have known user identifiers, we can check the
+result. The speed layer flagged 281 users, and 279 of them were fake bots, a precision of 99.3\%.
+The most active one sent 190 events in 10 seconds (z-score 31.6). The other 2 users were real
+ones. One of them also bought three items (88.53 USD), so it was probably a fast human shopper.
+This is why the platform only \emph{flags} suspicious users and does not block them
+automatically.
+
+\subsubsection{Price changes and conversion (Q8)}
+
+The product dimension keeps the history of prices (SCD type 2), so we can compare the conversion
+rate of a product (purchases divided by views) before and after each price change.
+Table~\ref{tab:05_price} groups the 10,060 changes by size.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Price change} & \textbf{Changes} & \textbf{Conversion before} & \textbf{Conversion after} \\
+\midrule
+Price cut, under 10\% & 6,399 & 0.735\% & 0.752\% \\
+Price rise, under 10\% & 1,842 & 0.805\% & 0.838\% \\
+Price cut, 10\% or more & 1,197 & 0.588\% & 0.916\% \\
+Price rise, 10\% or more & 622 & 0.896\% & 0.957\% \\
+\bottomrule
+\end{tabular}
+\caption{Average conversion rate before and after a price change.}
+\label{tab:05_price}
+\end{table}
+
+The only large effect appears after a price cut of 10\% or more: conversion rises by about 56\%.
+In the other groups it moves by less than 10\% of its value. This suggests that small discounts
+are hardly noticed, while large ones are. We have to be careful with this result. The model is
+designed to compare 7 days before and after a change, but we only have 3 days of data, so each
+side covers one or two days. It is also a correlation: other things, such as a campaign, may have
+changed at the same time.
+
+% ============================================================================
 \subsection{Business Intelligence and Dashboards}
-\pagebreak
+\label{sec:05_dashboards}
+
+Business intelligence means turning data into information that people can act on
+\cite{sharda2018}. We use two tools because our users ask two kinds of questions
+(Table~\ref{tab:05_tools}).
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.0cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+ & \textbf{Grafana} & \textbf{Apache Superset} \\
+\midrule
+Question & What is happening now? & What happened, and why? \\
+Data source & ClickHouse (speed layer) & Trino on the Gold tables, and ClickHouse \\
+Freshness & Refreshes every 10 seconds & Updated after each batch run; ClickHouse charts on page reload \\
+Typical user & Operations, marketing & Management, analysts, data team \\
+Pages & 1 real-time dashboard & 4 dashboard pages \\
+\bottomrule
+\end{tabularx}
+\caption{The two dashboard tools and their roles.}
+\label{tab:05_tools}
+\end{table}
+
+Together they offer the twelve features of Table~\ref{tab:05_features}, each linked to a user and
+a decision.
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}r >{\raggedright\arraybackslash}p{4.2cm} >{\raggedright\arraybackslash}p{2.6cm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{\#} & \textbf{Feature} & \textbf{Where} & \textbf{Decision it supports} \\
+\midrule
+1 & Live conversion funnel & Grafana & Check a category whose purchases drop \\
+2 & Live revenue per minute & Grafana & Follow a sale event while it runs \\
+3 & Top-10 trending products & Grafana & Choose products to promote \\
+4 & Cart-abandonment alerts & Grafana, page 3 & Send a reminder to the customer \\
+5 & Bot alerts and their accuracy & Grafana, page 3 & Review or limit suspicious users \\
+6 & Consistency check of the stream & Grafana & Detect a streaming query that falls behind \\
+7 & Revenue, orders and AOV & Superset page 1 & Follow business performance \\
+8 & Ranking of categories and brands & Superset page 1 & Plan stock and partnerships \\
+9 & Session funnel by category & Superset page 2 & Find where customers give up \\
+10 & Effect of price changes & Superset page 2 & Decide the size of a discount \\
+11 & Data quality results & Superset page 4 & Decide whether the data can be trusted \\
+12 & Batch and stream reconciliation & Superset page 4 & Measure the error of real-time numbers \\
+\bottomrule
+\end{tabularx}
+\caption{Features of the dashboards.}
+\label{tab:05_features}
+\end{table}
+
+All screenshots in this section were taken on 11 December 2026 from the running platform.
+
+\subsubsection{Real-time dashboard in Grafana}
+
+The Grafana dashboard shows the last hour of the stream and refreshes by itself
+(Figure~\ref{fig:05_grafana_overview}). Its panels are labelled with the business question they
+answer. The dashboard also has two Kafka monitoring panels; they need the optional monitoring
+services, which were not running, so they are left out of the screenshot.
+
+\NaviEdFigure{image/ch5/grafana_overview.png}{Overview of the real-time dashboard in Grafana:
+funnel (Q1), revenue per minute, trending products (Q2), cart-abandonment alerts (Q3) and bot
+alerts (Q4).}{fig:05_grafana_overview}
+
+\paragraph{Funnel and conversion rate.} The table in Figure~\ref{fig:05_grafana_funnel} gives the
+funnel of the last five minutes per category, and the chart below follows two ratios minute by
+minute. The share of views that lead to a cart stays very low, while purchases divided by carts
+is often above 100\%, because of the purchases without a cart event explained above.
+
+\NaviEdFigure{image/ch5/grafana_funnel.png}{Real-time funnel by category (top) and conversion
+rates per minute (bottom).}{fig:05_grafana_funnel}
+
+\paragraph{Revenue and consistency.} The first chart of Figure~\ref{fig:05_grafana_revenue} shows
+the revenue of each minute. The second one is a health check: two independent streaming queries
+count the purchases, and their difference should stay near zero. At the right edge the lines
+separate because one query is a few minutes behind the other, so the newest points are not
+complete yet.
+
+\NaviEdFigure{image/ch5/grafana_revenue.png}{Revenue per minute (top) and the number of purchases
+counted by two streaming queries (bottom).}{fig:05_grafana_revenue}
+
+\paragraph{Trending products.} Figure~\ref{fig:05_grafana_trending} lists the products with the
+highest score in the latest 10-minute window, grouped by category.
+
+\NaviEdFigure{image/ch5/grafana_trending.png}{Top-10 trending products per category with their
+score.}{fig:05_grafana_trending}
+
+\paragraph{Alerts.} Figure~\ref{fig:05_grafana_alerts} shows the two kinds of alerts. The upper
+chart counts the abandoned carts per minute and the money they contain (the number of alerts looks
+flat because it shares the axis with the much larger amount). The lower table lists the newest
+bot alerts with the number of events and the z-score, so an operator can judge how suspicious each
+user is.
+
+\NaviEdFigure{image/ch5/grafana_alerts.png}{Cart-abandonment alerts per minute (top) and the
+latest bot alerts (bottom).}{fig:05_grafana_alerts}
+
+\subsubsection{Analytical dashboards in Superset}
+
+In Superset we split the analysis into four pages, one for each topic and audience. All pages are
+created by the script \texttt{scripts/superset\_batch\_dashboard.py}, so they can be rebuilt on
+another machine with one command. Each page starts with a few large numbers and continues with
+charts that explain them.
+
+\paragraph{Page 1: E-commerce Revenue.} This page is for management
+(Figure~\ref{fig:05_revenue}). The three cards give revenue, orders and AOV. Below them, the bar
+charts show the daily trend and the best categories, and the donut chart and the table compare the
+brands.
+
+\NaviEdFigure{image/ch5/superset_revenue.png}{Superset page 1: revenue, orders and average order
+value, by day, category and brand.}{fig:05_revenue}
+
+\paragraph{Page 2: Customer Behavior.} This page is for the product and pricing teams. The first
+half (Figure~\ref{fig:05_behavior_a}) shows how many sessions buy, the session funnel and the
+traffic share of each category. The second half (Figure~\ref{fig:05_behavior_b}) compares the
+categories and shows the effect of price changes.
+
+\NaviEdFigure{image/ch5/superset_behavior_a.png}{Superset page 2: session indicators, conversion
+funnel and share of sessions by category.}{fig:05_behavior_a}
+
+\NaviEdFigure{image/ch5/superset_behavior_b.png}{Superset page 2 (continued): purchase rate by
+category, conversion table and price changes.}{fig:05_behavior_b}
+
+\paragraph{Page 3: Cart Abandonment \& Bots.} This page is for the marketing and the trust and
+safety teams, and reads the real-time tables. Its cards (Figure~\ref{fig:05_bots_a}) always show a
+number together with its total, for example 3,543 abandoning users out of 110,223, so that the
+reader knows whether it is large or small. It also states the time range of the data and lists any
+purchase made by a flagged user. The charts (Figure~\ref{fig:05_bots_b}) describe the abandoned
+carts and the detected bots.
+
+\NaviEdFigure{image/ch5/superset_cart_bots_a.png}{Superset page 3: headline numbers of cart
+abandonment and bot detection, data time range and purchases by flagged users.}{fig:05_bots_a}
+
+\NaviEdFigure{image/ch5/superset_cart_bots_b.png}{Superset page 3 (continued): value and size of
+abandoned carts, most active suspected bots and share of correct alerts.}{fig:05_bots_b}
+
+\paragraph{Page 4: Data Quality \& Reconciliation.} This page is for our own data team
+(Figure~\ref{fig:05_quality}). It answers the question ``can we trust the other three pages?''. It
+shows the result of the quality checks of each day and compares the numbers of the speed layer
+with those of the batch layer. The results are discussed in Chapter~\ref{sec:07_conclusion}.
+
+\NaviEdFigure{image/ch5/superset_quality.png}{Superset page 4: data quality checks and comparison
+between the batch layer and the speed layer.}{fig:05_quality}
+
+\subsubsection{Design choices}
+
+We followed a few simple rules when building the dashboards:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{One page, one audience.} A manager does not need to scroll past bot alerts to find
+        the revenue.
+  \item \textbf{Numbers with context.} Cards show a unit and, when useful, the total, such as
+        ``39,151 / 632,752 sessions''.
+  \item \textbf{Readable labels.} Internal codes are replaced by names, for example
+        \texttt{unknown} is shown as ``Uncategorized''.
+  \item \textbf{History and replay kept apart.} The business pages only use the 2019 data, so
+        replayed events are never counted as new revenue.
+  \item \textbf{The right chart for the question.} Trends use line or bar charts, steps use a
+        funnel, shares use donut charts and detailed values use tables.
+\end{itemize}
+
+\endgroup

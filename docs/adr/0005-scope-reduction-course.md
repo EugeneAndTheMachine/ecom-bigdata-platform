@@ -1,0 +1,26 @@
+# ADR-0005 — Thu gọn phạm vi cho vừa môn học (giữ lõi Lambda, cắt ML online và benchmark mở rộng)
+
+- **Trạng thái:** Proposed — 2026-11-30 (chờ nhóm chốt)
+- **Bối cảnh:**
+  - Đề cương gốc được ước lượng cho 5 người × 10 tuần: 6 luồng, 6 nguồn dữ liệu, ≥ 3 mô hình ML, 6 loại benchmark. ADR-0001 đã bỏ F2 (CDC), F3 (API ngoài) và sentiment; stack còn lại vẫn khoảng 20 container.
+  - Chạy thật trên một laptop (31 GB RAM, Docker 16 GB) cho thấy chi phí vận hành lớn: CPU host 100% khi khởi động toàn bộ stack; một ngày medallion mất 11–19 phút, nên backfill một tháng tốn 6–8 giờ chạy tuần tự (SCD2 cần đúng thứ tự ngày).
+  - Phần lớn lỗi gặp khi dựng là lỗi hạ tầng (xung đột dependency, image ngừng phát hành, cổng, bộ nhớ Trino, token Airflow), không phải logic phân tích. Thời gian còn lại nên dành cho đo đạc và báo cáo.
+  - Đã chạy được và có số liệu: F1 replay + chaos, F4 funnel/trending/purchases, F5 Bronze → Silver → Gold qua Airflow (01–03/10/2019; Gold khớp CSV nguồn, dbt 54/54 test, DQ 0 dòng lỗi), dashboard Grafana và Superset.
+- **Quyết định:**
+  - **Giữ nguyên (lõi chấm điểm):** F1 replay + chaos; F5 medallion + DQ gate + SCD2 + dbt Gold; reconciliation batch ↔ stream; dashboard Grafana (real-time) và Superset (batch).
+  - **Thu gọn:**
+    - F4: chạy `funnel, trending, session_state, bot, revenue`; bỏ `sessionization` khỏi danh sách mặc định (`STREAMING_JOBS`) vì `session_state` đã trả lời Q3 và cấp feature online. Code giữ lại.
+    - Dữ liệu lịch sử: backfill **1 tuần** (01–07/10/2019) thay cho 7 tháng.
+    - ML (F6): giữ **RFM + K-means** (Q6) và **ALS** (Q7) chạy offline, kết quả ghi bảng `ml.*`. Q7 demo bằng bảng gợi ý; Recommend API chỉ demo ở chế độ trending nếu còn thời gian.
+    - Benchmark (mục 8.3 đề cương): chỉ **2 thí nghiệm**: định dạng lưu trữ (CSV vs Parquet vs Delta, có/không Z-order) và watermark (30 s / 2 phút / 10 phút so với % event bị loại).
+  - **Bỏ, ghi vào "hạn chế và hướng phát triển":** model purchase intent và promote champion trên MLflow; Recommend API realtime có rerank theo intent; thí nghiệm scale-out nhiều worker và chịu lỗi (kill broker/worker); tách 2 máy batch/stream; Prometheus và Kafka UI (profile `obs` vẫn giữ, không bật mặc định).
+- **Hệ quả:**
+  - (+) Phần còn lại vừa vài buổi làm việc: lấy số Q3/Q4/reconciliation, backfill 1 tuần, 2 model, 2 benchmark, viết report. Máy dev chạy được mà không cần bật cùng lúc mọi profile.
+  - (+) Report vẫn đủ các yêu cầu cốt lõi: Lambda có đối soát định lượng, xử lý stream có trạng thái và watermark, lakehouse nhiều tầng có kiểm soát chất lượng, ML cho phân khúc và gợi ý.
+  - (−) Q6 "nguy cơ rời bỏ" (recency > 45 ngày) không có ý nghĩa trên 1 tuần dữ liệu; báo cáo phân khúc RFM, nêu churn như hướng phát triển.
+  - (−) Không còn số liệu về khả năng mở rộng (scale-out) và chịu lỗi; báo cáo dựa trên kiến trúc (checkpoint, sink idempotent) và thử restart đã làm (restart streaming không nhân đôi dữ liệu).
+  - Code của các phần bị cắt vẫn nằm trong repo; không xoá để có thể bật lại sau.
+- **Phương án đã cân nhắc:**
+  - Giữ nguyên phạm vi sau ADR-0001: không kịp đo đạc và viết report trong thời gian còn lại.
+  - Cắt cả streaming, chỉ làm batch: mất phần Lambda và reconciliation, là điểm khác biệt chính của đề tài.
+  - Bỏ Airflow, chạy job bằng script: rẻ hơn nhưng mất orchestration, retry và backfill theo ngày mà đề cương yêu cầu.

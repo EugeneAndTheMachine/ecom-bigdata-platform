@@ -358,7 +358,6 @@ Các task Spark dùng `SparkSubmitOperator` (client mode, driver nằm trong con
 ### 9.3 Việc tiếp theo
 
 1. Sửa lỗi bộ nhớ của `fact_events`, chạy lại Gold cho 04–07/10, rồi chạy lại `python -I scripts/superset_batch_dashboard.py` để dashboard hiển thị 7 ngày.
-2. Merge PR #3 (ADR-0005) sau khi nhóm review.
-3. Chạy ML tối thiểu: RFM + ALS offline trên 7 ngày lịch sử.
-4. Làm 2 benchmark (đề xuất: throughput/độ trễ speed layer theo `REPLAY_SPEED`; thời gian medallion theo số ngày).
-5. Hoàn thiện báo cáo/slide từ các số liệu ở mục 9.2.
+2. Chạy ML tối thiểu: RFM + ALS offline trên 7 ngày lịch sử.
+3. Làm 2 benchmark (đề xuất: throughput/độ trễ speed layer theo `REPLAY_SPEED`; thời gian medallion theo số ngày).
+4. Hoàn thiện báo cáo/slide từ các số liệu ở mục 9.2.
